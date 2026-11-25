@@ -141,7 +141,7 @@ function injectWalletBridgeForSupabase(rawHtml, gameId){
   return bridge+rawHtml;
 }
 
-// ===== WALLET SERVICE DÙNG CHUNG SUPABASE (giống Loto) =====
+// ===== WALLET SERVICE DÙNG CHUNG SUPABASE =====
 async function deductBalanceSupabase(userId, amount, gameId, roomId, description){
   amount = Number(amount);
   const {data: prof} = await supabase.from('profiles').select('balance, demo_balance, total_wagered').eq('id', userId).single();
@@ -150,7 +150,7 @@ async function deductBalanceSupabase(userId, amount, gameId, roomId, description
   let wagerToAdd = 0;
   if(newDemo >= amount){
     newDemo -= amount;
-    // FIX: demo không tính vào tiến độ cược rút tiền
+    // demo không tính vào tiến độ cược rút tiền
     await supabase.from('profiles').update({demo_balance:newDemo}).eq('id', userId);
   }else if((prof.balance||0) >= amount){
     newBal -= amount; deductedFrom='real';

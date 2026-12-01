@@ -1207,7 +1207,7 @@ app.get('/api/rooms', async (req,res)=>{
       }
       
       // Lấy số người chơi
-      const {data: players} = await supabase.from('room_players').select('user_id, is_bot').eq('room_id', room.id);
+      const {data: players} = await supabase.from('room_players').select('user_id, is_bot, is_demo').eq('room_id', room.id);
       const realPlayers = players ? players.filter(p=>!p.is_bot) : [];
       const totalPlayers = players ? players.length : 0;
 
@@ -1252,6 +1252,8 @@ app.get('/api/rooms', async (req,res)=>{
         totalPlayers: totalPlayers,
         maxPlayers: 10, // ép tất cả phòng lên 10 người
         bet_amount: room.bet_amount || room.bet || 0,
+        isDemoRoom: (players || []).filter(p=>!p.is_bot).length ? !(players || []).some(p=>!p.is_bot && !p.is_demo) : null,
+        requiresRealBalance: (players || []).some(p=>!p.is_bot && !p.is_demo),
         fee: room.fee_percent || room.fee || 6,
         status: room.status || 'waiting',
         drawnCount: drawnCount,
@@ -1299,11 +1301,9 @@ app.get('/api/rooms/:roomId', async (req,res)=>{
     const game = activeGames.get(roomId);
     const isPlaying = room.status === 'playing' || (game && game.isDrawing);
     // ==== NEW: return hostId, status, isPlaying, ready states ====
-    const readyMap = roomReadyStates.get(roomId);
-    const playersWithReady = (players || []).map(p=>{
-      const isReady = readyMap ? !!readyMap.get(p.user_id) : false;
-      return {...p, isReady};
-    });
+    const hostIdForReady = room.host_id || roomHosts.get(roomId) || null;
+    const playersWithReady = attachReady(roomId, players, hostIdForReady);
+    const roomIsDemo = getRoomIsDemo(players, hostIdForReady);
     res.json({
       ...room, 
       players: playersWithReady, 
@@ -1312,6 +1312,8 @@ app.get('/api/rooms/:roomId', async (req,res)=>{
       totalPlayers: players ? players.length : 0,
       hostId: room.host_id || roomHosts.get(roomId) || null,
       host_id: room.host_id || roomHosts.get(roomId) || null,
+      isDemoRoom: roomIsDemo,
+      requiresRealBalance: roomIsDemo === false,
       status: room.status,
       isPlaying,
       audioMode: roomAudioModes.get(roomId) || room.audio_mode || 'MUSIC'
@@ -1352,6 +1354,80 @@ const connectedUserSockets = new Map(); // userId -> Set(socketId) for private c
 const pendingFriendRequests = new Map(); // key: toUserId_fromUserId -> request data
 // ===== RECONNECT GRACE - tự động thử lại 3 lần trước khi đá =====
 const reconnectingPlayers = new Map();
+// ===== HELPERS: che do phong (that/demo) + badge san sang + doi cuoc =====
+// Mode phong lay theo HOST: host choi that => phong that, host choi demo => phong demo.
+// Khong cho lan lon that/demo trong cung 1 phong.
+function getRoomIsDemo(players, hostId){
+  const real = (players || []).filter(p => !p.is_bot);
+  if(!real.length) return null; // phong trong, chua xac dinh mode
+  const host = hostId ? real.find(p => p.user_id === hostId) : null;
+  if(host) return !!host.is_demo;
+  // Host da roi: neu con ai choi that thi coi la phong that
+  return !real.some(p => !p.is_demo);
+}
+// Gan them isReady / isHost / readyBadge cho tung ve de frontend ve badge len tam ve.
+// Chu phong mac dinh isReady=true (khong can bam San sang), khach chua bam thi false.
+function attachReady(roomId, players, hostId){
+  const m = roomReadyStates.get(roomId);
+  const host = hostId || roomHosts.get(roomId);
+  return (players || []).map(p => {
+    const isHost = host ? p.user_id === host : false;
+    const isReady = isHost ? true : (m ? !!m.get(p.user_id) : false);
+    return { ...p, isReady, isHost, readyBadge: isReady,
+      readyBadgeText: isHost ? '👑 Chủ phòng' : (isReady ? '✅ Đã sẵn sàng' : '⏳ Chưa sẵn sàng') };
+  });
+}
+// Doi cuoc: chi chu phong, chi khi waiting. Dung chung cho socket + REST.
+async function changeRoomBet(roomId, userId, newBet){
+  if(!roomId || !userId) return { ok: false, error: 'Thiếu thông tin phòng / người chơi' };
+  const bet = Number(newBet);
+  if(!Number.isInteger(bet) || bet < 0 || bet > 10000000) return { ok: false, error: 'Tiền cược phải là số nguyên từ 0 đến 10.000.000' };
+  const { data: room } = await supabase.from('rooms').select('*').eq('id', roomId).single();
+  if(!room) return { ok: false, error: 'Phòng không tồn tại' };
+  const hostId = room.host_id || roomHosts.get(roomId);
+  if(hostId && hostId !== userId) return { ok: false, error: 'Chỉ chủ phòng mới được đổi tiền cược' };
+  if(room.status !== 'waiting') return { ok: false, error: `Chỉ đổi cược khi phòng đang chờ. Phòng đang ở trạng thái: ${room.status}` };
+  const game = activeGames.get(roomId);
+  if(game && game.isDrawing) return { ok: false, error: 'Phòng đang quay, không thể đổi cược' };
+  const { data: players } = await supabase.from('room_players').select('*').eq('room_id', roomId);
+  const roomIsDemo = getRoomIsDemo(players, hostId);
+  const oldBet = room.bet_amount || 0;
+  if(bet === oldBet) return { ok: false, error: 'Tiền cược mới giống cược cũ' };
+  // Chu phong phai du so du cho muc cuoc moi, theo dung mode phong
+  if(bet > 0){
+    const hostProf = await getProfileById(userId);
+    const hostBal = roomIsDemo ? (hostProf?.demo_balance || 0) : (hostProf?.balance || 0);
+    if(hostBal < bet) return { ok: false, error: roomIsDemo
+      ? `Bạn chỉ có ${hostBal.toLocaleString()} demo, không đủ đặt cược ${bet.toLocaleString()} demo`
+      : `Bạn chỉ có ${hostBal.toLocaleString()} xu thật, không đủ đặt cược ${bet.toLocaleString()} xu thật` };
+  }
+  const { error } = await supabase.from('rooms').update({ bet_amount: bet }).eq('id', roomId);
+  if(error) return { ok: false, error: error.message };
+  // Cuoc doi => tat ca phai xac nhan lai tu dau
+  roomReadyStates.set(roomId, new Map());
+  const lacking = [];
+  for(const p of (players || []).filter(x => !x.is_bot)){
+    const prof = await getProfileById(p.user_id);
+    const bal = roomIsDemo ? (prof?.demo_balance || 0) : (prof?.balance || 0);
+    if(bet > 0 && bal < bet) lacking.push({ userId: p.user_id, username: p.username, balance: bal, needed: bet });
+  }
+  const withReady = attachReady(roomId, players, hostId);
+  io.to(roomId).emit('bet-changed', { roomId, betAmount: bet, oldBetAmount: oldBet, changedBy: userId,
+    isDemoRoom: roomIsDemo, playersNeedTopup: lacking,
+    message: `Chủ phòng đã đổi cược ${oldBet.toLocaleString()} → ${bet.toLocaleString()} xu ${roomIsDemo ? '(demo)' : ''}` });
+  io.to(roomId).emit('players-update', withReady);
+  io.to(roomId).emit('room-info', { ...room, bet_amount: bet, status: 'waiting', hostId, host_id: hostId });
+  io.to(roomId).emit('toast', { message: `💰 Chủ phòng đã đổi tiền cược: ${oldBet.toLocaleString()} → ${bet.toLocaleString()} xu ${roomIsDemo ? '(demo)' : ''}. Mọi người cần bấm Sẵn sàng lại!`, type: 'info' });
+  for(const p of withReady) io.to(roomId).emit('ticket-ready-update', { roomId, userId: p.user_id, username: p.username, isReady: p.isReady, isHost: p.isHost, showBadge: p.readyBadge, badgeText: p.readyBadgeText });
+  return { ok: true, betAmount: bet, oldBetAmount: oldBet, isDemoRoom: roomIsDemo, playersNeedTopup: lacking };
+}
+// REST: POST /api/rooms/:roomId/bet { userId, betAmount } - chi chu phong, chi khi waiting
+app.post('/api/rooms/:roomId/bet', async (req, res) => {
+  const r = await changeRoomBet(req.params.roomId, req.body.userId || req.body.hostId, req.body.betAmount);
+  if(!r.ok) return res.status(400).json({ ok: false, error: r.error });
+  res.json({ ok: true, ...r });
+});
+
 const RECONNECT_GRACE_MS = 60000; // 60s / lan - app bi kill mo lai thuong mat >60s
 const MAX_RECONNECT_ATTEMPTS = 5; // tong 5x60s = 5 phut cho vao lai
 
@@ -1546,6 +1622,33 @@ io.on('connection', (socket)=>{
     }
     // Bỏ qua check mật khẩu cho người đã trong phòng vào lại (quên pass sau khi crash)
     if(!isRejoinAfterDisconnect && room.password && room.password!==password) return socket.emit('error','Sai mật khẩu phòng');
+    // ===== DIEU KIEN VAO PHONG CHOI VOI NGUOI THAT: phong that chi nhan tien that, phong demo chi nhan demo =====
+    // - Phong SOLO (choi voi bot): mien, demo thoai mai.
+    // - Phong cuoc = 0: mien.
+    // - Nguoi da co ghe (rejoin / dang trong phong): mien, de khong bi kick giua van vi so du doi.
+    // - Phong trong (chua ai): mien, nguoi vao dau tien se dinh mode phong.
+    if(!isExistingPlayer && !isRejoinAfterDisconnect && !roomId.startsWith('SOLO-')){
+      const betToJoin = room.bet_amount || room.bet || 0;
+      if(betToJoin > 0){
+        const { data: existingPlayers } = await supabase.from('room_players').select('*').eq('room_id', roomId);
+        const roomIsDemoJoin = getRoomIsDemo(existingPlayers, room.host_id || roomHosts.get(roomId));
+        if(roomIsDemoJoin !== null){
+          const profJoin = await getProfileById(userId);
+          const realJoin = profJoin?.balance || 0;
+          const demoJoin = profJoin?.demo_balance || 0;
+          if(roomIsDemoJoin === false && realJoin < betToJoin){
+            const msg = `Phòng này chơi tiền thật, cần số dư thật ≥ ${betToJoin.toLocaleString()} xu. Bạn chỉ có ${realJoin.toLocaleString()} xu thật. Nạp thêm hoặc vào phòng demo.`;
+            socket.emit('join-blocked-no-real-balance', { roomId, betAmount: betToJoin, balance: realJoin, demoBalance: demoJoin, message: msg });
+            return socket.emit('error', msg);
+          }
+          if(roomIsDemoJoin === true && demoJoin < betToJoin){
+            const msg = `Phòng này chơi demo, cần số dư demo ≥ ${betToJoin.toLocaleString()} demo. Bạn chỉ có ${demoJoin.toLocaleString()} demo.`;
+            socket.emit('join-blocked-no-demo-balance', { roomId, betAmount: betToJoin, balance: realJoin, demoBalance: demoJoin, message: msg });
+            return socket.emit('error', msg);
+          }
+        }
+      }
+    }
     socket.join(roomId);
     socket.data.userId = userId;
     socket.data.roomId = roomId;
@@ -1565,20 +1668,24 @@ io.on('connection', (socket)=>{
       const finalTicket = ticket || generateLotoTicket();
       const username = await getUsernameById(userId);
       const color = ticketColor || '#'+Math.floor(Math.random()*16777215).toString(16);
-      // FIX BUG 1 - Server recalc is_demo based on real balance vs room bet, not just client flag
+      // FIX: ep is_demo theo mode phong - khong cho lan that/demo, khong tu doi that->demo nhu truoc.
+      // Phong that => vao bang that, phong demo => vao bang demo. Phong trong / SOLO / cuoc 0 moi xet theo so du nguoi vao.
       let is_demo = !!isDemo;
       try{
         const prof = await getProfileById(userId);
         const betToCheck = room.bet_amount || room.bet || 0;
-        if(prof){
+        const { data: playersForMode } = await supabase.from('room_players').select('*').eq('room_id', roomId);
+        const roomModeIsDemo = getRoomIsDemo(playersForMode, room.host_id || roomHosts.get(roomId));
+        if(roomModeIsDemo !== null){
+          is_demo = roomModeIsDemo;
+        } else if(prof){
           const realBal = prof.balance||0;
           const demoBal = prof.demo_balance||0;
-          // Ưu tiên thật
           if(realBal >= betToCheck) is_demo = false;
           else if(demoBal >= betToCheck) is_demo = true;
-          console.log(`[JOIN BUG1 FIX] user=${userId} real=${realBal} demo=${demoBal} bet=${betToCheck} clientIsDemo=${!!isDemo} => final is_demo=${is_demo}`);
         }
-      }catch(e){ console.log('[JOIN BUG1 calc error]', e.message); }
+        console.log(`[JOIN MODE] user=${userId} real=${prof?.balance||0} demo=${prof?.demo_balance||0} bet=${betToCheck} roomIsDemo=${roomModeIsDemo} clientIsDemo=${!!isDemo} => final is_demo=${is_demo}`);
+      }catch(e){ console.log('[JOIN MODE calc error]', e.message); }
       await supabase.from('room_players').insert({room_id:roomId, user_id:userId, username: username, ticket: finalTicket, ticket_color: color, is_bot:false, is_demo});
     } else if(existList.length>1){
       for(let i=1;i<existList.length;i++){
@@ -1597,12 +1704,8 @@ io.on('connection', (socket)=>{
         try{ await supabase.from('rooms').update({host_id: firstReal.user_id}).eq('id', roomId); }catch(e){}
       }
     }
-    // Add ready info to players
-    const readyMapForJoin = roomReadyStates.get(roomId);
-    const playersWithReady = (players||[]).map(p=>{
-      const isReady = readyMapForJoin ? !!readyMapForJoin.get(p.user_id) : false;
-      return {...p, isReady};
-    });
+    // Add ready info to players - chu phong mac dinh ready, kem badge cho tam ve
+    const playersWithReady = attachReady(roomId, players, room.host_id || roomHosts.get(roomId));
     io.to(roomId).emit('players-update', playersWithReady);
 
     if(isRejoinAfterDisconnect){
@@ -2002,6 +2105,29 @@ io.on('connection', (socket)=>{
         return;
       }
 
+
+      // ===== Check lai so du cua TAT CA truoc khi quay (ke ca nguoi vao phong tu truoc, so du co the da doi) =====
+      if(!isSoloRoomCheck){
+        const betStart = roomCheck.bet_amount || roomCheck.bet || 0;
+        if(betStart > 0){
+          const roomIsDemoStart = getRoomIsDemo(playersCheck, hostId);
+          const lackingStart = [];
+          for(const p of realPlayersCheck){
+            const profStart = await getProfileById(p.user_id);
+            const balStart = roomIsDemoStart ? (profStart?.demo_balance || 0) : (profStart?.balance || 0);
+            if(balStart < betStart) lackingStart.push({ userId: p.user_id, username: p.username, balance: balStart, needed: betStart });
+          }
+          if(lackingStart.length > 0){
+            console.log(`[BLOCKED] ${roomId} start blocked - ${lackingStart.length} players khong du so du`, lackingStart);
+            io.to(roomId).emit('start-blocked-no-balance', { betAmount: betStart, isDemoRoom: roomIsDemoStart, lacking: lackingStart });
+            io.to(roomId).emit('toast', { message: roomIsDemoStart
+              ? `⚠️ Có ${lackingStart.length} người chưa đủ số dư demo ≥ ${betStart.toLocaleString()} demo, chưa bắt đầu được!`
+              : `⚠️ Có ${lackingStart.length} người chưa đủ số dư thật ≥ ${betStart.toLocaleString()} xu, chưa bắt đầu được!`, type: 'warning' });
+            await supabase.from('rooms').update({status:'waiting'}).eq('id', roomId);
+            return;
+          }
+        }
+      }
 
       // Kiểm tra tất cả non-host đã sẵn sàng chưa
       if(!isSoloRoomCheck){
@@ -2816,16 +2942,23 @@ io.on('connection', (socket)=>{
       }catch(e){}
 
       io.to(roomId).emit('ready-update', {roomId, userId, username, isReady: !!isReady});
-      // Emit lại players-update với isReady
+      // Badge rieng cho tam ve cua nguoi vua bam - frontend chi can cap nhat 1 ve, khong can ve lai ca danh sach
+      io.to(roomId).emit('ticket-ready-update', { roomId, userId, username, isReady: !!isReady, isHost: false, showBadge: !!isReady, badgeText: !!isReady ? '✅ Đã sẵn sàng' : '⏳ Chưa sẵn sàng' });
+      // Emit lại players-update với isReady (chu phong luon ready)
       const {data: players} = await supabase.from('room_players').select('*').eq('room_id', roomId);
-      const playersWithReady = (players||[]).map(p=>{
-        const rMap = roomReadyStates.get(roomId);
-        const r = rMap ? !!rMap.get(p.user_id) : false;
-        return {...p, isReady: r};
-      });
+      const playersWithReady = attachReady(roomId, players, hostId);
       io.to(roomId).emit('players-update', playersWithReady);
     }catch(e){ console.log('toggle-ready error', e.message); }
   });
+
+  // ==== NEW: CHANGE BET - chi chu phong, chi khi waiting ====
+  const handleChangeBetSocket = async ({roomId, userId, betAmount}) => {
+    const r = await changeRoomBet(roomId, userId || socket.data.userId, betAmount);
+    if(!r.ok) return socket.emit('error', r.error);
+    socket.emit('bet-changed-ok', { roomId, ...r });
+  };
+  socket.on('change-bet', handleChangeBetSocket);
+  socket.on('update-bet', handleChangeBetSocket); // alias cho frontend cu
 
   // ==== NEW: CHANGE TICKET - đổi vé khác không cần rời phòng ====
   socket.on('change-ticket', async ({roomId, userId, ticket, ticketColor, isDemo})=>{
@@ -2841,8 +2974,13 @@ io.on('connection', (socket)=>{
       if(isTaken){
         return socket.emit('error','Vé đã được người khác chọn, hãy chọn vé khác');
       }
+      // FIX: doi ve khong duoc doi che do that/demo de luon che do phong. Client gui isDemo khac mode phong se bi ep ve mode phong.
+      const { data: roomRowForTicket } = await supabase.from('rooms').select('host_id').eq('id', roomId).single();
+      const hostIdForTicket = roomRowForTicket?.host_id || roomHosts.get(roomId);
+      const roomIsDemoTicket = getRoomIsDemo(allPlayers, hostIdForTicket);
+      const finalIsDemoTicket = roomIsDemoTicket !== null ? roomIsDemoTicket : !!isDemo;
       // Update DB
-      const {data: updated, error} = await supabase.from('room_players').update({ticket, ticket_color: ticketColor, is_demo: !!isDemo}).eq('room_id', roomId).eq('user_id', userId).select().single();
+      const {data: updated, error} = await supabase.from('room_players').update({ticket, ticket_color: ticketColor, is_demo: finalIsDemoTicket}).eq('room_id', roomId).eq('user_id', userId).select().single();
       if(error){
         console.log('change-ticket DB error', error.message);
         return socket.emit('error','Không thể đổi vé: '+error.message);
@@ -2868,18 +3006,15 @@ io.on('connection', (socket)=>{
         username,
         ticket,
         ticketColor,
-        isDemo: !!isDemo
+        isDemo: finalIsDemoTicket
       });
 
       // Gửi lại danh sách players với ready reset
       const {data: players} = await supabase.from('room_players').select('*').eq('room_id', roomId);
-      const playersWithReady = (players||[]).map(p=>{
-        const rMap = roomReadyStates.get(roomId);
-        const r = rMap ? !!rMap.get(p.user_id) : false;
-        return {...p, isReady: r};
-      });
+      const playersWithReady = attachReady(roomId, players, hostIdForTicket);
       io.to(roomId).emit('players-update', playersWithReady);
       io.to(roomId).emit('ready-update', {roomId, userId, username, isReady: false});
+      io.to(roomId).emit('ticket-ready-update', { roomId, userId, username, isReady: false, isHost: false, showBadge: false, badgeText: '⏳ Chưa sẵn sàng' });
 
     }catch(e){ console.log('change-ticket error', e.message); }
   });
@@ -3284,9 +3419,13 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
         }
         
         await supabase.from('room_players').delete().eq('room_id', leavingRoomId).eq('user_id', leavingUserId);
+        // Xoa trang thai san sang cua nguoi roi de chu phong khong thay badge cu
+        if(roomReadyStates.has(leavingRoomId)) roomReadyStates.get(leavingRoomId).delete(leavingUserId);
         io.to(leavingRoomId).emit('player-left', {userId: leavingUserId, username: leavingUsername || 'Người chơi', roomId: leavingRoomId, wasPlaying: !!isPlaying, forfeited: isPlaying ? betAmount : 0});
+        io.to(leavingRoomId).emit('ticket-ready-update', { roomId: leavingRoomId, userId: leavingUserId, username: leavingUsername || 'Người chơi', isReady: false, showBadge: false });
         const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', leavingRoomId);
-        io.to(leavingRoomId).emit('players-update', remainingPlayers);
+        const { data: roomRowForLeave } = await supabase.from('rooms').select('host_id').eq('id', leavingRoomId).single();
+        io.to(leavingRoomId).emit('players-update', attachReady(leavingRoomId, remainingPlayers, roomRowForLeave?.host_id || roomHosts.get(leavingRoomId)));
 
         // ===== FIX SYNC: khi rời phòng trong lúc đang quay, loại khỏi danh sách chờ audio =====
         if(game){

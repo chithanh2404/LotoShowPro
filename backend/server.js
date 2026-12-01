@@ -3019,6 +3019,45 @@ io.on('connection', (socket)=>{
     }catch(e){ console.log('change-ticket error', e.message); }
   });
 
+  // ==== KICK PLAYER - CHI CHU PHONG, CHI KHI PHONG DANG CHO ====
+  socket.on('kick-player', async ({roomId, userId, targetUserId, targetUsername})=>{
+    try{
+      if(!roomId || !userId || !targetUserId){
+        return socket.emit('kick-error', {roomId, message: 'Thiếu thông tin!'});
+      }
+      if(targetUserId === userId){
+        return socket.emit('kick-error', {roomId, message: 'Không thể tự mời mình ra!'});
+      }
+      const {data: room} = await supabase.from('rooms').select('*').eq('id', roomId).single();
+      if(!room) return socket.emit('kick-error', {roomId, message: 'Phòng không tồn tại!'});
+      const hostId = room.host_id || roomHosts.get(roomId);
+      if(hostId && hostId !== userId){
+        return socket.emit('kick-error', {roomId, message: 'Chỉ chủ phòng mới được mời người khác ra khỏi phòng!'});
+      }
+      const game = activeGames.get(roomId);
+      if((game && game.isDrawing) || room.status === 'playing' || room.status === 'counting'){
+        return socket.emit('kick-error', {roomId, message: 'Phòng đang quay số, không thể mời ra khỏi phòng!'});
+      }
+      const {data: target} = await supabase.from('room_players').select('*').eq('room_id', roomId).eq('user_id', targetUserId).maybeSingle();
+      if(!target) return socket.emit('kick-error', {roomId, message: 'Người này đã rời phòng rồi!'});
+      if(target.is_bot) return socket.emit('kick-error', {roomId, message: 'Không thể mời bot ra khỏi phòng!'});
+      const kickedName = target.username || targetUsername || 'Người chơi';
+      await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', targetUserId);
+      if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(targetUserId);
+      console.log(`[KICK] ${roomId} - host ${userId} kicked ${targetUserId} (${kickedName})`);
+      // Bao cho ca phong TRUOC khi cat socket cua nguoi bi kick khoi room
+      io.to(roomId).emit('player-kicked', {roomId, userId: targetUserId, username: kickedName, kickedBy: userId});
+      socket.emit('kick-ok', {roomId, userId: targetUserId, username: kickedName});
+      // Cat socket cua nguoi bi kick khoi room de ho khong nhan them event cua phong
+      try{
+        const sids = connectedUserSockets.get(targetUserId);
+        if(sids){ for(const sid of [...sids]){ const skt = io.sockets.sockets.get(sid); if(skt) skt.leave(roomId); } }
+      }catch(e){}
+      const {data: players} = await supabase.from('room_players').select('*').eq('room_id', roomId);
+      io.to(roomId).emit('players-update', attachReady(roomId, players, hostId));
+    }catch(e){ console.log('kick-player error', e.message); socket.emit('kick-error', {roomId, message: 'Lỗi mời ra: ' + e.message}); }
+  });
+
 
 
 socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{

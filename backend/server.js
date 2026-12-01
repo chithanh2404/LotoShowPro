@@ -11,7 +11,11 @@ dotenv.config();
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: "*", methods: ["GET","POST"] }
+  cors: { origin: "*", methods: ["GET","POST"] },
+  pingInterval: 25000,
+  pingTimeout: 60000,
+  // Mang chap chon <2 phut: Socket.IO tu resume socket cu, khong can join-room lai
+  connectionStateRecovery: { maxDisconnectionDuration: 2 * 60 * 1000 }
 });
 
 app.use(cors({ origin: "*" }));
@@ -1317,6 +1321,28 @@ app.get('/api/rooms/:roomId', async (req,res)=>{
   }
 });
 
+
+// ===== FIX REJOIN: app mo lai hoi server minh dang o phong nao + ve nao =====
+// GET /api/users/:userId/active-room -> {roomId, room, ticket, ticketColor}
+// Client dung cai nay de tu dong join-room lai ma khong can nho roomId truoc do.
+app.get('/api/users/:userId/active-room', async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const { data: rows } = await supabase.from('room_players').select('room_id, ticket, ticket_color').eq('user_id', userId);
+    if (!rows || rows.length === 0) return res.json({ ok: true, roomId: null });
+    // Uu tien: playing > counting > waiting > finished - duyet theo thu tu rows tra ve
+    for (const row of rows) {
+      const { data: room } = await supabase.from('rooms').select('*').eq('id', row.room_id).single();
+      if (!room) continue;
+      if (room.status === 'finished') continue; // phong da xong thi khong tu dong keo ve (de client tu chon doi van sau / tao phong moi, van giu ve qua my-ticket)
+      return res.json({ ok: true, roomId: room.id, room, ticket: row.ticket, ticketColor: row.ticket_color });
+    }
+    // Chi con phong finished -> tra phong finished gan nhat de client hien "doi van sau" + giu ve cu
+    const { data: room } = await supabase.from('rooms').select('*').eq('id', rows[0].room_id).single();
+    return res.json({ ok: true, roomId: rows[0].room_id, room: room || null, ticket: rows[0].ticket, ticketColor: rows[0].ticket_color, isFinished: true });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
 // ===== SOCKET.IO GAME LOOP =====
 const activeGames = new Map();
 const roomAudioModes = new Map(); // audio mode sync
@@ -1326,8 +1352,8 @@ const connectedUserSockets = new Map(); // userId -> Set(socketId) for private c
 const pendingFriendRequests = new Map(); // key: toUserId_fromUserId -> request data
 // ===== RECONNECT GRACE - tự động thử lại 3 lần trước khi đá =====
 const reconnectingPlayers = new Map();
-const RECONNECT_GRACE_MS = 20000;
-const MAX_RECONNECT_ATTEMPTS = 3;
+const RECONNECT_GRACE_MS = 60000; // 60s / lan - app bi kill mo lai thuong mat >60s
+const MAX_RECONNECT_ATTEMPTS = 5; // tong 5x60s = 5 phut cho vao lai
 
 function getReconnectKey(roomId, userId){ return `${roomId}:${userId}`; }
 
@@ -1357,13 +1383,11 @@ async function finalizeForfeitAndKick(roomId, userId, username){
         }
       }
     }
-    if(!game && roomNow && roomNow.status==='finished'){
-      console.log(`[RECONNECT FINAL] ${roomId} - Game finished, cleaning`);
+    // FIX: Khong dang quay (waiting/finished) thi KHONG kick, KHONG xoa ve.
+    // Nguoi choi chi tam mat mang / doi van sau, giu nguyen seat de vao lai dung ve cu.
+    if(!game || (roomNow && roomNow.status !== 'playing' && roomNow.status !== 'counting' && !game.isDrawing)){
+      console.log(`[RECONNECT KEEP-SEAT] ${roomId} - ${userId} mat mang khi khong quay (status=${roomNow?.status}), GIU VE, khong kick`);
       reconnectingPlayers.delete(getReconnectKey(roomId, userId));
-      await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', userId);
-      io.to(roomId).emit('player-left', {userId, username: username || 'Người chơi', roomId, wasPlaying: true, forfeited: 0, reason:'reconnect_failed_finished'});
-      const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', roomId);
-      io.to(roomId).emit('players-update', remainingPlayers||[]);
       return;
     }
 
@@ -1378,7 +1402,7 @@ async function finalizeForfeitAndKick(roomId, userId, username){
         });
         return;
       }
-      await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', userId).catch(()=>{});
+      // FIX SOLO: giu ve, khong delete - nguoi choi solo quay lai bat cu luc nao cung dung ve cu
       io.to(roomId).emit('player-reconnect-failed', {userId, username: username || 'Người chơi', roomId, attempts: MAX_RECONNECT_ATTEMPTS, isSolo: true});
       return;
     }
@@ -1688,6 +1712,10 @@ io.on('connection', (socket)=>{
     io.to(roomId).emit('room-audio-mode', {roomId, mode: currentAudioMode});
     socket.emit('room-audio-mode', {roomId, mode: currentAudioMode});
     const joinedPlayer = players.find(p=>p.user_id===userId);
+    // FIX: tra rieng ve cu ve cho nguoi vua join - client luu vao localStorage de lan sau văng van gui lai dung ve nay
+    if(joinedPlayer && joinedPlayer.ticket){
+      socket.emit('my-ticket', {roomId, ticket: joinedPlayer.ticket, ticketColor: joinedPlayer.ticket_color, userId});
+    }
     const joinedUsername = joinedPlayer ? (joinedPlayer.username || await getUsernameById(userId) || 'Người chơi') : (await getUsernameById(userId) || 'Người chơi');
     io.to(roomId).emit('player-joined', {userId, username: joinedUsername, roomId});
 
@@ -3185,9 +3213,14 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
     }catch(e){ console.log('friend-response error', e.message); }
   });
 
-  socket.on('leave-room', async ({roomId, userId, username})=>{
+  socket.on('leave-room', async ({roomId, userId, username, keepSeat})=>{
     try{
       if(roomId) socket.leave(roomId);
+      // FIX: keepSeat=true (app background / văng / doi van sau) -> chi roi socket, GIU nguyen row room_players + ve
+      if(keepSeat){
+        console.log(`[LEAVE KEEP-SEAT] ${roomId} - ${userId || socket.data.userId} roi tam, giu ve`);
+        return;
+      }
       let leavingUserId = userId || socket.data.userId;
       // Cleanup tracking
       if(leavingUserId && connectedUserSockets.has(leavingUserId)){
@@ -3571,8 +3604,10 @@ async function cleanupEmptyRooms(){
         }
         continue;
       }
-      // 3. Phòng chờ (waiting) mà tạo quá 90 phút và vẫn < 2 người -> dọn (bị kẹt từ 17/08)
-      if(room.status === 'waiting' && ageMinutes > 90 && realCount < 2){
+      // 3. FIX: Phong waiting chi don khi KHONG CON AI (realCount===0).
+      // Truoc day realCount==1 + >90p cung bi xoa het room_players -> mat phong + mat ve.
+      // Gio giu nguyen seat/ve, nguoi choi 1 minh doi van sau van vao lai duoc.
+      if(room.status === 'waiting' && ageMinutes > 90 && realCount === 0){
         await supabase.from('room_players').delete().eq('room_id', room.id);
         await supabase.from('rooms').update({status:'finished'}).eq('id', room.id);
         // hoặc delete hẳn:

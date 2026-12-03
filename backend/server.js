@@ -1209,6 +1209,10 @@ app.post('/api/sepay/webhook', async (req, res) => {
 
     console.log(`Deposit success: ${matchedDeposit.id} for user ${matchedDeposit.user_id} +${matchedDeposit.amount} - new balance ${newBalance}`);
 
+    // Bao Telegram: lenh nap da AUTO DUYET (SePay webhook) - fire-and-forget, khong chan response cho SePay
+    getProfileById(matchedDeposit.user_id).then(function(prof){
+      notifyTelegram('✅ <b>NẠP TIỀN ĐÃ ĐƯỢC DUYỆT (AUTO)</b>\n👤 Tên: ' + escapeHtml((prof && prof.username) || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n💵 Số tiền: ' + Number(matchedDeposit.amount).toLocaleString() + ' VND\n🏦 Mã chuyển khoản: ' + escapeHtml(matchedDeposit.transfer_content || matchedDeposit.id) + '\n💰 Số dư mới: ' + Number(newBalance).toLocaleString() + ' xu\n🌐 IP (SePay webhook): ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req)));
+    }).catch(function(){});
     res.json({ success: true, message: 'Deposit confirmed', depositId: matchedDeposit.id, newBalance });
   }catch(e){
     console.error('Sepay webhook error:', e);
@@ -1381,12 +1385,14 @@ app.get('/api/rooms', async (req,res)=>{
         if(diffMinutes > 10 && realPlayers.length === 0) continue;
       }
 
-      // KHONG xoa phong trong GET /api/rooms nua - chi an phong khong con ai online.
-      if(totalPlayers === 0){
-        continue;
-      }
-      // Nếu chỉ toàn bot mà không có người thật -> không hiện trong danh sách chung
-      if(realPlayers.length === 0){
+      // ===== TRANG THAI ONLINE / OFFLINE - tinh tu socket that, KHONG luu DB =====
+      // online = co it nhat 1 nguoi that dang ket noi trong phong.
+      // KHONG luu cot status vao DB: cot DB se loi thoi ngay khi server crash, mat
+      // su kien leave, hoac user reconnect - con socket la nguon su that tuoi nhat.
+      // Phong offline bi loc khoi danh sach chung.
+      const onlineCount = realPlayers.length;
+      const online = onlineCount > 0;
+      if(!online){
         continue;
       }
       // Lấy tiến trình từ activeGames
@@ -1414,6 +1420,8 @@ app.get('/api/rooms', async (req,res)=>{
         playerCount: realPlayers.length,
         realPlayersCount: realPlayers.length,
         totalPlayers: totalPlayers,
+        online: true, // chi phong online moi duoc tra ve; phong offline da bi loc o tren
+        onlineCount: onlineCount,
         maxPlayers: 10, // ép tất cả phòng lên 10 người
         bet_amount: room.bet_amount || room.bet || 0,
         isDemoRoom: (players || []).filter(p=>!p.is_bot).length ? !(players || []).some(p=>!p.is_bot && !p.is_demo) : null,
@@ -1874,7 +1882,12 @@ io.on('connection', (socket)=>{
         }
       }
     }
-    socket.join(roomId);
+        // FIX GHOST ROOM: vao phong moi phai ROI KENH PHONG CU truoc. Neu khong, socket van
+    // nam trong kenh phong cu -> GET /api/rooms dem no la "dang choi" mai, phong cu
+    // hien hoai du khong con ai that su o do (socket.data.roomId bi ghi de nen server
+    // cung khong biet socket con o phong cu).
+    try{ if(socket.data.roomId && socket.data.roomId !== roomId) socket.leave(socket.data.roomId); }catch(e){}
+socket.join(roomId);
     socket.data.userId = userId;
     socket.data.roomId = roomId;
     // Track for private chat
@@ -2112,7 +2125,12 @@ io.on('connection', (socket)=>{
 
   socket.on('modular-join', async ({roomId, gameId, userId})=>{
     if(!roomId||!gameId||!userId) return;
-    socket.join(roomId);
+        // FIX GHOST ROOM: nhu join-room - roi kenh phong cu truoc. Truoc day modular-join
+    // khong set socket.data.userId/roomId nen socket mac ket trong kenh cu mai.
+    try{ if(socket.data.roomId && socket.data.roomId !== roomId) socket.leave(socket.data.roomId); }catch(e){}
+    socket.data.userId = userId;
+    socket.data.roomId = roomId;
+socket.join(roomId);
     if(!global.modularRooms.has(roomId)){
       global.modularRooms.set(roomId, {gameId, players:[], pot:0, bets:{}, board: gameId==='caro'?Array(15).fill(0).map(()=>Array(15).fill('')):null, currentTurn:null});
     }
@@ -2272,7 +2290,9 @@ io.on('connection', (socket)=>{
     for(let i=0;i<botCount;i++){
       await supabase.from('room_players').insert({room_id:roomId, is_bot:true, bot_name:`Bot ${i+1}`, ticket: generateLotoTicket(), ticket_color: botColors[i % botColors.length], is_demo:false});
     }
-    socket.join(roomId);
+        // FIX GHOST ROOM: roi kenh phong cu truoc khi vao phong solo.
+    try{ if(socket.data.roomId && socket.data.roomId !== roomId) socket.leave(socket.data.roomId); }catch(e){}
+socket.join(roomId);
     socket.data.userId = userId;
     socket.data.roomId = roomId;
     if(!connectedUserSockets.has(userId)){

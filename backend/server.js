@@ -723,57 +723,116 @@ app.get('/api/admin/stats', async (req,res)=>{
     const {adminId} = req.query;
     const adminProfile = await getProfileById(adminId);
     if(!isAdmin(adminProfile)) return res.status(403).json({error:'Forbidden'});
-    
+
+    // ---- Chuan hoa 1 row (view hay fallback) ve 1 shape duy nhat de client khong phai doan ten cot ----
+    const num = (v)=>{ const n = Number(v); return Number.isFinite(n) ? n : 0; };
+    const pickName = (row)=>{
+      if(!row) return '';
+      if(row.username) return row.username;
+      const prof = row.profiles;
+      if(Array.isArray(prof) && prof[0]) return prof[0].username || prof[0].email || '';
+      if(prof && typeof prof === 'object') return prof.username || prof.email || '';
+      if(row.email) return row.email;
+      return '';
+    };
+    const normWinner = (row)=>{
+      const username = pickName(row);
+      return {
+        user_id: row.user_id || row.userId || null,
+        username,
+        profiles: { username: username || (row.user_id ? String(row.user_id).slice(0,8) : 'N/A') },
+        amount: num(row.total_win ?? row.total_amount ?? row.total_won ?? row.amount ?? row.sum),
+        total_win: num(row.total_win ?? row.total_amount ?? row.total_won ?? row.amount ?? row.sum),
+        count: num(row.win_count ?? row.count ?? row.total_wins ?? row.wins ?? 0),
+        win_count: num(row.win_count ?? row.count ?? row.total_wins ?? row.wins ?? 0),
+        total_win_demo: num(row.total_win_demo ?? row.demo_amount ?? 0),
+        win_demo_count: num(row.win_demo_count ?? row.demo_count ?? 0),
+      };
+    };
+    const normLoser = (row)=>{
+      const username = pickName(row);
+      return {
+        user_id: row.user_id || row.userId || null,
+        username,
+        profiles: { username: username || (row.user_id ? String(row.user_id).slice(0,8) : 'N/A') },
+        amount: num(row.total_lose ?? row.total_amount ?? row.total_lost ?? row.amount ?? row.sum),
+        total_lose: num(row.total_lose ?? row.total_amount ?? row.total_lost ?? row.amount ?? row.sum),
+        count: num(row.lose_count ?? row.count ?? row.total_loses ?? row.loses ?? 0),
+        lose_count: num(row.lose_count ?? row.count ?? row.total_loses ?? row.loses ?? 0),
+        total_lose_demo: num(row.total_lose_demo ?? row.demo_amount ?? 0),
+        lose_demo_count: num(row.lose_demo_count ?? row.demo_count ?? 0),
+      };
+    };
+    // View tra ve toan 0 (sai ten cot) thi coi nhu view hong -> dung fallback ben duoi.
+    const viewLooksBroken = (rows, amountKey, countKey)=> rows.every(r=>num(r[amountKey])===0 && num(r[countKey])===0 && num(r.total_win_demo ?? r.total_lose_demo ?? 0)===0);
+
+    // ---- Doc het transactions theo trang (Supabase mac dinh cap 1000 rows) ----
+    async function fetchAllTxByTypes(types){
+      const out = [];
+      const PAGE = 1000;
+      for(let from=0; from<50000; from+=PAGE){
+        const {data, error} = await supabase.from('transactions').select('user_id, amount, type').in('type', types).range(from, from+PAGE-1);
+        if(error) throw new Error(error.message);
+        if(!data || !data.length) break;
+        out.push(...data);
+        if(data.length < PAGE) break;
+      }
+      return out;
+    }
+    async function attachUsernames(rows){
+      for(const r of rows){
+        if(!r.username){
+          const prof = await getProfileById(r.user_id);
+          r.username = prof ? (prof.username || prof.email || '') : '';
+          r.profiles = { username: r.username || (r.user_id ? String(r.user_id).slice(0,8) : 'N/A') };
+        }
+      }
+      return rows;
+    }
+
     let winStats = null;
     let loseStats = null;
+    // 1) Thu view truoc (neu Supabase co tao view) - NHUNG van chuan hoa lai ten cot.
     try{
-      const {data: winnersView} = await supabase.from('admin_top_winners').select('*').limit(20);
-      if(winnersView && winnersView.length>0) winStats = winnersView;
+      const {data: winnersView, error: wErr} = await supabase.from('admin_top_winners').select('*').limit(20);
+      if(!wErr && winnersView && winnersView.length>0){
+        const mapped = winnersView.map(normWinner);
+        if(!viewLooksBroken(mapped, 'total_win', 'win_count')) winStats = mapped;
+      }
     }catch(e){ console.log('admin_top_winners view error', e.message); }
-    
     try{
-      const {data: losersView} = await supabase.from('admin_top_losers').select('*').limit(20);
-      if(losersView && losersView.length>0) loseStats = losersView;
+      const {data: losersView, error: lErr} = await supabase.from('admin_top_losers').select('*').limit(20);
+      if(!lErr && losersView && losersView.length>0){
+        const mapped = losersView.map(normLoser);
+        if(!viewLooksBroken(mapped, 'total_lose', 'lose_count')) loseStats = mapped;
+      }
     }catch(e){ console.log('admin_top_losers view error', e.message); }
-    
+
+    // 2) Fallback: tong hop tu transactions - gom ca that + demo (RIENG BIET),
+    // gom ca forfeit (roi phong khi dang quay mat cuoc cung la thua, truoc day bi sot).
     if(!winStats){
-      const {data} = await supabase.from('transactions').select('user_id, amount').eq('type','win');
-      if(data){
-        const grouped = {};
-        data.forEach(t=>{
-          if(!grouped[t.user_id]) grouped[t.user_id]={user_id:t.user_id, amount:0, count:0};
-          grouped[t.user_id].amount += t.amount;
-          grouped[t.user_id].count++;
-        });
-        winStats = Object.values(grouped).sort((a,b)=>b.amount-a.amount).slice(0,20);
-        for(let w of winStats){
-          const prof = await getProfileById(w.user_id);
-          w.profiles = {username: prof ? (prof.username||prof.email) : w.user_id.slice(0,8)};
-          w.total_win = w.amount;
-          w.win_count = w.count;
-        }
-      }
+      const rows = await fetchAllTxByTypes(['win','win_demo']);
+      const grouped = {};
+      rows.forEach(t=>{
+        if(!grouped[t.user_id]) grouped[t.user_id]={user_id:t.user_id, total_win:0, win_count:0, total_win_demo:0, win_demo_count:0};
+        if(t.type==='win'){ grouped[t.user_id].total_win += num(t.amount); grouped[t.user_id].win_count++; }
+        else { grouped[t.user_id].total_win_demo += num(t.amount); grouped[t.user_id].win_demo_count++; }
+      });
+      winStats = Object.values(grouped).sort((a,b)=>(b.total_win-a.total_win) || (b.total_win_demo-a.total_win_demo)).slice(0,20).map(r=>({...r, amount:r.total_win, count:r.win_count, username:''}));
+      await attachUsernames(winStats);
     }
-    
     if(!loseStats){
-      const {data} = await supabase.from('transactions').select('user_id, amount').eq('type','lose');
-      if(data){
-        const grouped = {};
-        data.forEach(t=>{
-          if(!grouped[t.user_id]) grouped[t.user_id]={user_id:t.user_id, amount:0, count:0};
-          grouped[t.user_id].amount += Math.abs(t.amount);
-          grouped[t.user_id].count++;
-        });
-        loseStats = Object.values(grouped).sort((a,b)=>b.amount-a.amount).slice(0,20);
-        for(let l of loseStats){
-          const prof = await getProfileById(l.user_id);
-          l.profiles = {username: prof ? (prof.username||prof.email) : l.user_id.slice(0,8)};
-          l.total_lose = l.amount;
-          l.lose_count = l.count;
-        }
-      }
+      const rows = await fetchAllTxByTypes(['lose','lose_demo','forfeit','forfeit_demo']);
+      const grouped = {};
+      rows.forEach(t=>{
+        if(!grouped[t.user_id]) grouped[t.user_id]={user_id:t.user_id, total_lose:0, lose_count:0, total_lose_demo:0, lose_demo_count:0};
+        if(t.type==='lose' || t.type==='forfeit'){ grouped[t.user_id].total_lose += Math.abs(num(t.amount)); grouped[t.user_id].lose_count++; }
+        else { grouped[t.user_id].total_lose_demo += Math.abs(num(t.amount)); grouped[t.user_id].lose_demo_count++; }
+      });
+      loseStats = Object.values(grouped).sort((a,b)=>(b.total_lose-a.total_lose) || (b.total_lose_demo-a.total_lose_demo)).slice(0,20).map(r=>({...r, amount:r.total_lose, count:r.lose_count, username:''}));
+      await attachUsernames(loseStats);
     }
-    
+
     let withdrawStats = [];
     try{
       const {data} = await supabase.from('withdrawals').select('user_id, amount, profiles!withdrawals_user_id_fkey(username)').eq('status','approved').order('amount', {ascending:false}).limit(20);
@@ -793,7 +852,7 @@ app.get('/api/admin/stats', async (req,res)=>{
         }
       }
     }
-    
+
     res.json({topWinners: winStats || [], topLosers: loseStats || [], topWithdrawals: withdrawStats || []});
   }catch(e){ console.log('stats error', e); res.status(500).json({error:e.message}); }
 });
@@ -1199,20 +1258,24 @@ app.get('/api/rooms', async (req,res)=>{
     for(const room of rooms || []){
       // Bỏ phòng SOLO? Giữ lại phòng riêng thôi, bỏ SOLO khỏi danh sách chung
       if(room.id && room.id.startsWith('SOLO-')) continue;
-      // Chỉ lấy phòng chưa finished hoặc mới finished
+      // Lấy số người chơi - NEU QUERY LOI thi KHONG xoa phong, KHONG ket luan phong trong.
+      // Truoc day players=null (do loi) bi tinh la 0 nguoi -> GET /api/rooms XOA LUON phong dang co nguoi.
+      const {data: players, error: playersError} = await supabase.from('room_players').select('user_id, is_bot, is_demo').eq('room_id', room.id);
+      if(playersError){
+        console.log(`[GET-ROOMS] Khong doc duoc players cua phong ${room.id}, bo qua lan nay (KHONG xoa):`, playersError.message);
+        continue;
+      }
+      const realPlayers = (players || []).filter(p=>!p.is_bot);
+      const totalPlayers = (players || []).length;
+
+      // Phong finished qua 10 phut chi an khi khong con nguoi that nao - con nguoi cho van sau thi van hien.
       if(room.status === 'finished'){
         const updatedAt = room.updated_at ? new Date(room.updated_at) : new Date(room.created_at);
         const diffMinutes = (now - updatedAt) / 1000 / 60;
-        if(diffMinutes > 10) continue; // bỏ phòng finished quá 10 phút
+        if(diffMinutes > 10 && realPlayers.length === 0) continue;
       }
-      
-      // Lấy số người chơi
-      const {data: players} = await supabase.from('room_players').select('user_id, is_bot, is_demo').eq('room_id', room.id);
-      const realPlayers = players ? players.filter(p=>!p.is_bot) : [];
-      const totalPlayers = players ? players.length : 0;
 
-      // ===== FIX: CHỈ GIỮ PHÒNG CÓ NGƯỜI THẬT - XÓA PHÒNG TRỐNG =====
-      // Nếu không có ai cả -> xóa luôn khỏi DB và bỏ qua
+      // ===== FIX: CHI XOA PHONG KHI CHAC CHAN TRONG (query thanh cong + 0 rows) =====
       if(totalPlayers === 0){
         // Xóa phòng rác khỏi DB (không block luồng chính)
         supabase.from('rooms').delete().eq('id', room.id).then(()=> {
@@ -1377,6 +1440,65 @@ function attachReady(roomId, players, hostId){
       readyBadgeText: isHost ? '👑 Chủ phòng' : (isReady ? '✅ Đã sẵn sàng' : '⏳ Chưa sẵn sàng') };
   });
 }
+// ===== HOST: tu dong chuyen chu phong + tu chua host cu (host_id tro toi nguoi da roi) =====
+// 1 nguon that duy nhat cho host: rooms.host_id. Neu host_id null hoac tro toi nguoi da roi phong
+// thi gan cho nguoi that vao som nhat con lai. Duoc goi o join / start / leave / kick / finalize.
+async function ensureRoomHost(roomId){
+  try{
+    const { data: room } = await supabase.from('rooms').select('*').eq('id', roomId).single();
+    if(!room) return null;
+    const { data: players } = await supabase.from('room_players').select('*').eq('room_id', roomId).order('created_at', {ascending:true});
+    const real = (players || []).filter(p=>!p.is_bot);
+    if(!real.length) return room.host_id || null;
+    const hostStillHere = room.host_id && real.some(p=>p.user_id===room.host_id);
+    if(hostStillHere){ roomHosts.set(roomId, room.host_id); return room.host_id; }
+    const newHost = real[0];
+    await supabase.from('rooms').update({host_id: newHost.user_id}).eq('id', roomId);
+    roomHosts.set(roomId, newHost.user_id);
+    if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(room.host_id);
+    return newHost.user_id;
+  }catch(e){ console.log('ensureRoomHost error', e.message); return roomHosts.get(roomId) || null; }
+}
+// Gui lai players-update + room-info voi isReady/isHost moi nhat cho ca phong.
+async function broadcastPlayersWithReady(roomId){
+  try{
+    const { data: room } = await supabase.from('rooms').select('*').eq('id', roomId).single();
+    if(!room) return;
+    const { data: players } = await supabase.from('room_players').select('*').eq('room_id', roomId);
+    io.to(roomId).emit('players-update', attachReady(roomId, players || [], room.host_id || roomHosts.get(roomId)));
+    io.to(roomId).emit('room-info', { ...room, hostId: room.host_id, host_id: room.host_id });
+  }catch(e){ console.log('broadcastPlayersWithReady error', e.message); }
+}
+// Chuyen host: chi goi khi host cu da roi that / bi kick / mat mang qua han.
+// Khong doi khi host chi tam roi (keepSeat) - truong hop do da return som truoc khi goi ham nay.
+async function transferHostIfNeeded(roomId, leavingUserId, reason){
+  try{
+    if(!roomId || !leavingUserId) return null;
+    const { data: room } = await supabase.from('rooms').select('*').eq('id', roomId).single();
+    if(!room) return null;
+    const curHost = room.host_id || roomHosts.get(roomId);
+    if(curHost && curHost !== leavingUserId) return curHost; // host khong phai nguoi roi -> giu nguyen
+    const { data: players } = await supabase.from('room_players').select('*').eq('room_id', roomId).order('created_at', {ascending:true});
+    const real = (players || []).filter(p=>!p.is_bot);
+    if(!real.length) return null; // phong het nguoi that -> de logic xoa phong lo
+    const newHost = real[0];
+    if(newHost.user_id === leavingUserId) return null;
+    await supabase.from('rooms').update({host_id: newHost.user_id}).eq('id', roomId);
+    roomHosts.set(roomId, newHost.user_id);
+    if(roomReadyStates.has(roomId)){
+      const m = roomReadyStates.get(roomId);
+      m.delete(leavingUserId);
+      m.set(newHost.user_id, true);
+    }
+    const newName = newHost.username || 'Người chơi';
+    io.to(roomId).emit('host-changed', { roomId, oldHostId: leavingUserId, newHostId: newHost.user_id, newHostUsername: newName, reason: reason || 'host_left',
+      message: `👑 ${newName} đã trở thành chủ phòng!` });
+    io.to(roomId).emit('toast', { message: `👑 ${newName} đã trở thành chủ phòng!`, type: 'info' });
+    await broadcastPlayersWithReady(roomId);
+    console.log(`[HOST TRANSFER] ${roomId} - ${leavingUserId} -> ${newHost.user_id} (${reason||'host_left'})`);
+    return newHost.user_id;
+  }catch(e){ console.log('transferHostIfNeeded error', e.message); return null; }
+}
 // Doi cuoc: chi chu phong, chi khi waiting. Dung chung cho socket + REST.
 async function changeRoomBet(roomId, userId, newBet){
   if(!roomId || !userId) return { ok: false, error: 'Thiếu thông tin phòng / người chơi' };
@@ -1516,7 +1638,9 @@ async function finalizeForfeitAndKick(roomId, userId, username){
     await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', userId);
     io.to(roomId).emit('player-left', {userId, username: username || 'Người chơi', roomId, wasPlaying: !!(game && game.roomData && (game.roomData.status==='playing'||game.roomData.status==='counting')), forfeited: betAmount||0, reason:'reconnect_failed'});
     const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', roomId);
-    io.to(roomId).emit('players-update', remainingPlayers||[]);
+    io.to(roomId).emit('players-update', attachReady(roomId, remainingPlayers||[], roomHosts.get(roomId)));
+      // Host mat mang qua han -> chuyen host cho nguoi con lai (neu host la nguoi bi da)
+      await transferHostIfNeeded(roomId, userId, 'host_disconnected');
 
     if(game){
       try{
@@ -1693,19 +1817,16 @@ io.on('connection', (socket)=>{
       }
     }
     const {data: players} = await supabase.from('room_players').select('*').eq('room_id',roomId);
-    // Cache host
-    if(room.host_id){
-      roomHosts.set(roomId, room.host_id);
-    } else if(!roomHosts.has(roomId) && players && players.length>0){
-      // First player becomes host if no host
-      const firstReal = players.find(p=>!p.is_bot);
-      if(firstReal){
-        roomHosts.set(roomId, firstReal.user_id);
-        try{ await supabase.from('rooms').update({host_id: firstReal.user_id}).eq('id', roomId); }catch(e){}
-      }
+    // SELF-HEAL HOST: host_id null HOAC tro toi nguoi da roi -> gan cho nguoi that vao som nhat.
+    // Truoc day chi xu ly khi host_id null, nen phong co host cu da roi thi mai khong co host moi.
+    const effectiveHostId = await ensureRoomHost(roomId);
+    if(effectiveHostId) roomHosts.set(roomId, effectiveHostId);
+    if(effectiveHostId && room.host_id && effectiveHostId !== room.host_id){
+      const _nh = (players||[]).find(p=>p.user_id===effectiveHostId);
+      io.to(roomId).emit('host-changed', { roomId, oldHostId: room.host_id, newHostId: effectiveHostId, newHostUsername: (_nh && _nh.username) || '', reason: 'host_healed', message: `👑 ${(_nh && _nh.username) || 'Người chơi'} đã trở thành chủ phòng!` });
     }
     // Add ready info to players - chu phong mac dinh ready, kem badge cho tam ve
-    const playersWithReady = attachReady(roomId, players, room.host_id || roomHosts.get(roomId));
+    const playersWithReady = attachReady(roomId, players, effectiveHostId || room.host_id || roomHosts.get(roomId));
     io.to(roomId).emit('players-update', playersWithReady);
 
     if(isRejoinAfterDisconnect){
@@ -2076,7 +2197,19 @@ io.on('connection', (socket)=>{
     // === NEW: CHECK HOST + READY ===
     try{
       const {data: roomCheck} = await supabase.from('rooms').select('*').eq('id', roomId).single();
-      const hostId = roomCheck ? roomCheck.host_id : roomHosts.get(roomId);
+      let hostId = roomCheck ? roomCheck.host_id : roomHosts.get(roomId);
+      // SELF-HEAL: host_id tro toi nguoi da roi tu truoc (phong cu) -> gan host moi truoc khi check,
+      // neu khong se khong ai duoc cong nhan la host va nut Bat dau quay khong bao gio hien.
+      try{
+        const _isSoloStart = roomId && roomId.startsWith('SOLO-');
+        if(!_isSoloStart){
+          const healedHost = await ensureRoomHost(roomId);
+          if(healedHost && healedHost !== hostId){
+            hostId = healedHost;
+            await broadcastPlayersWithReady(roomId);
+          }
+        }
+      }catch(e){ console.log('[START-GAME] ensure host error', e.message); }
       // Chỉ chủ phòng mới được bắt đầu
       if(hostId && userId && hostId !== userId){
         console.log(`[BLOCKED] ${roomId} start blocked - ${userId} not host (${hostId})`);
@@ -2304,6 +2437,8 @@ io.on('connection', (socket)=>{
               await supabase.from('rooms').update({status:'finished', winner_id: null}).eq('id',roomId);
               activeGames.delete(roomId);
               roomReadyStates.delete(roomId);
+              // Dong bo lai badge san sang cho ca phong (sau van, ai cung ve chua san sang)
+              broadcastPlayersWithReady(roomId);
               io.to(roomId).emit('game-draw', {
                 number: num,
                 drawn: [...game.drawn],
@@ -2458,6 +2593,8 @@ io.on('connection', (socket)=>{
               
               activeGames.delete(roomId);
               roomReadyStates.delete(roomId);
+              // Dong bo lai badge san sang cho ca phong (sau van, ai cung ve chua san sang)
+              broadcastPlayersWithReady(roomId);
               
               io.to(roomId).emit('game-won', {
                 winners: winnersFound.map(w=>w.player),
@@ -3055,10 +3192,42 @@ io.on('connection', (socket)=>{
       }catch(e){}
       const {data: players} = await supabase.from('room_players').select('*').eq('room_id', roomId);
       io.to(roomId).emit('players-update', attachReady(roomId, players, hostId));
+      // Phong thu: neu nguoi bi kick lai la host (host doi giua chung) thi chuyen host.
+      await transferHostIfNeeded(roomId, targetUserId, 'host_kicked');
     }catch(e){ console.log('kick-player error', e.message); socket.emit('kick-error', {roomId, message: 'Lỗi mời ra: ' + e.message}); }
   });
 
 
+
+  // ==== TRANSFER HOST - CHU PHONG CHUYEN QUYEN CHO NGUOI KHAC (chu dong) ====
+  socket.on('transfer-host', async ({roomId, userId, targetUserId, targetUsername})=>{
+    try{
+      if(!roomId || !userId || !targetUserId) return socket.emit('transfer-host-error', {roomId, message: 'Thiếu thông tin!'});
+      if(targetUserId === userId) return socket.emit('transfer-host-error', {roomId, message: 'Không thể chuyển cho chính mình!'});
+      const {data: room} = await supabase.from('rooms').select('*').eq('id', roomId).single();
+      if(!room) return socket.emit('transfer-host-error', {roomId, message: 'Phòng không tồn tại!'});
+      const hostId = room.host_id || roomHosts.get(roomId);
+      if(hostId && hostId !== userId) return socket.emit('transfer-host-error', {roomId, message: 'Chỉ chủ phòng mới được chuyển quyền!'});
+      const game = activeGames.get(roomId);
+      if((game && game.isDrawing) || room.status === 'playing' || room.status === 'counting') return socket.emit('transfer-host-error', {roomId, message: 'Phòng đang quay, không thể chuyển chủ phòng!'});
+      const {data: target} = await supabase.from('room_players').select('*').eq('room_id', roomId).eq('user_id', targetUserId).maybeSingle();
+      if(!target) return socket.emit('transfer-host-error', {roomId, message: 'Người này đã rời phòng rồi!'});
+      if(target.is_bot) return socket.emit('transfer-host-error', {roomId, message: 'Không thể chuyển cho bot!'});
+      await supabase.from('rooms').update({host_id: targetUserId}).eq('id', roomId);
+      roomHosts.set(roomId, targetUserId);
+      if(roomReadyStates.has(roomId)){
+        const m = roomReadyStates.get(roomId);
+        m.set(targetUserId, true); // host moi mac dinh san sang
+        m.set(userId, false); // host cu ve lam khach -> phai bam san sang lai
+      }
+      const newName = target.username || targetUsername || 'Người chơi';
+      console.log(`[HOST TRANSFER MANUAL] ${roomId} - ${userId} -> ${targetUserId} (${newName})`);
+      io.to(roomId).emit('host-changed', {roomId, oldHostId: userId, newHostId: targetUserId, newHostUsername: newName, reason: 'manual_transfer', message: `👑 ${newName} đã trở thành chủ phòng!`});
+      io.to(roomId).emit('toast', {message: `👑 ${newName} đã trở thành chủ phòng!`, type:'info'});
+      socket.emit('transfer-host-ok', {roomId, newHostId: targetUserId, newHostUsername: newName});
+      await broadcastPlayersWithReady(roomId);
+    }catch(e){ console.log('transfer-host error', e.message); socket.emit('transfer-host-error', {roomId, message: 'Lỗi chuyển chủ phòng: ' + e.message}); }
+  });
 
 socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
     console.warn(`[FALSE WIN] ${roomId} client báo win ảo ${winner?.username||winner?.user_id} - ${reason} - drawn ${drawnCount}`);
@@ -3465,6 +3634,9 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
         const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', leavingRoomId);
         const { data: roomRowForLeave } = await supabase.from('rooms').select('host_id').eq('id', leavingRoomId).single();
         io.to(leavingRoomId).emit('players-update', attachReady(leavingRoomId, remainingPlayers, roomRowForLeave?.host_id || roomHosts.get(leavingRoomId)));
+        // ===== HOST TRANSFER: host roi that -> chuyen cho nguoi that vao som nhat con lai =====
+        // (keepSeat tam roi da return som o tren nen khong chay vao day)
+        await transferHostIfNeeded(leavingRoomId, leavingUserId, 'host_left');
 
         // ===== FIX SYNC: khi rời phòng trong lúc đang quay, loại khỏi danh sách chờ audio =====
         if(game){

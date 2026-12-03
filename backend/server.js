@@ -1499,7 +1499,7 @@ async function transferHostIfNeeded(roomId, leavingUserId, reason){
     return newHost.user_id;
   }catch(e){ console.log('transferHostIfNeeded error', e.message); return null; }
 }
-// Doi cuoc: chi chu phong, chi khi waiting. Dung chung cho socket + REST.
+// Doi cuoc: chi chu phong, chi khi phong dang nghi giua cac van (waiting hoac finished). Dung chung cho socket + REST.
 async function changeRoomBet(roomId, userId, newBet){
   if(!roomId || !userId) return { ok: false, error: 'Thiếu thông tin phòng / người chơi' };
   const bet = Number(newBet);
@@ -1508,7 +1508,10 @@ async function changeRoomBet(roomId, userId, newBet){
   if(!room) return { ok: false, error: 'Phòng không tồn tại' };
   const hostId = room.host_id || roomHosts.get(roomId);
   if(hostId && hostId !== userId) return { ok: false, error: 'Chỉ chủ phòng mới được đổi tiền cược' };
-  if(room.status !== 'waiting') return { ok: false, error: `Chỉ đổi cược khi phòng đang chờ. Phòng đang ở trạng thái: ${room.status}` };
+  // 'finished' (vua xong van, cho van moi) cung duoc doi cuoc - truoc day chi chap nhan 'waiting'
+  // nen host doi cuoc sau khi xong van bi chan voi toast "Phong dang o trang thai: finished".
+  // Phong 'finished' khong con game dang chay (activeGames da bi xoa o cuoi van) nen doi cuoc an toan.
+  if(room.status !== 'waiting' && room.status !== 'finished') return { ok: false, error: `Chỉ đổi cược khi phòng đang chờ hoặc vừa xong ván. Phòng đang ở trạng thái: ${room.status}` };
   const game = activeGames.get(roomId);
   if(game && game.isDrawing) return { ok: false, error: 'Phòng đang quay, không thể đổi cược' };
   const { data: players } = await supabase.from('room_players').select('*').eq('room_id', roomId);
@@ -1538,12 +1541,12 @@ async function changeRoomBet(roomId, userId, newBet){
     isDemoRoom: roomIsDemo, playersNeedTopup: lacking,
     message: `Chủ phòng đã đổi cược ${oldBet.toLocaleString()} → ${bet.toLocaleString()} xu ${roomIsDemo ? '(demo)' : ''}` });
   io.to(roomId).emit('players-update', withReady);
-  io.to(roomId).emit('room-info', { ...room, bet_amount: bet, status: 'waiting', hostId, host_id: hostId });
+  io.to(roomId).emit('room-info', { ...room, bet_amount: bet, status: room.status, hostId, host_id: hostId });
   io.to(roomId).emit('toast', { message: `💰 Chủ phòng đã đổi tiền cược: ${oldBet.toLocaleString()} → ${bet.toLocaleString()} xu ${roomIsDemo ? '(demo)' : ''}. Mọi người cần bấm Sẵn sàng lại!`, type: 'info' });
   for(const p of withReady) io.to(roomId).emit('ticket-ready-update', { roomId, userId: p.user_id, username: p.username, isReady: p.isReady, isHost: p.isHost, showBadge: p.readyBadge, badgeText: p.readyBadgeText });
   return { ok: true, betAmount: bet, oldBetAmount: oldBet, isDemoRoom: roomIsDemo, playersNeedTopup: lacking };
 }
-// REST: POST /api/rooms/:roomId/bet { userId, betAmount } - chi chu phong, chi khi waiting
+// REST: POST /api/rooms/:roomId/bet { userId, betAmount } - chi chu phong, chi khi waiting/finished
 app.post('/api/rooms/:roomId/bet', async (req, res) => {
   const r = await changeRoomBet(req.params.roomId, req.body.userId || req.body.hostId, req.body.betAmount);
   if(!r.ok) return res.status(400).json({ ok: false, error: r.error });
@@ -3088,7 +3091,7 @@ io.on('connection', (socket)=>{
     }catch(e){ console.log('toggle-ready error', e.message); }
   });
 
-  // ==== NEW: CHANGE BET - chi chu phong, chi khi waiting ====
+  // ==== NEW: CHANGE BET - chi chu phong, chi khi waiting/finished ====
   const handleChangeBetSocket = async ({roomId, userId, betAmount}) => {
     const r = await changeRoomBet(roomId, userId || socket.data.userId, betAmount);
     if(!r.ok) return socket.emit('error', r.error);

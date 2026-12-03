@@ -29,6 +29,68 @@ const DEPOSIT_BANK_INFO = {
 };
 const DEPOSIT_BANK = DEPOSIT_BANK_INFO;
 
+// ===================== TELEGRAM NOTIFY =====================
+// Gui thong bao ve group Telegram. Fire-and-forget: khong bao gio lam cham
+// hay that bai request chinh, loi chi log.
+const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || '8205697874:AAHi7OGHg46Ii_cXY3IzcW4KvgfurX-YDCo';
+const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID || '-5469548109';
+function escapeHtml(s){
+  return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+function getClientIp(req){
+  try{
+    const fwd = (req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if(fwd) return fwd;
+    const ip = req.ip || req.socket?.remoteAddress || '';
+    return String(ip).replace(/^::ffff:/, '') || 'unknown';
+  }catch(e){ return 'unknown'; }
+}
+function getDomain(req, fallback){
+  try{
+    if(fallback) return String(fallback);
+    const origin = req.headers.origin || req.headers.referer || '';
+    if(origin){ try{ return new URL(origin).hostname; }catch(e){ return origin; } }
+    return req.hostname || 'unknown';
+  }catch(e){ return fallback || 'unknown'; }
+}
+function formatVnTime(d){
+  try{
+    return new Intl.DateTimeFormat('vi-VN', {timeZone:'Asia/Ho_Chi_Minh', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}).format(d || new Date());
+  }catch(e){ return (d || new Date()).toISOString(); }
+}
+async function sendTelegram(text){
+  try{
+    if(!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) return;
+    await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({chat_id: TELEGRAM_CHAT_ID, text, parse_mode:'HTML', disable_web_page_preview:true})
+    });
+  }catch(e){ console.log('[TELEGRAM] send fail:', e.message); }
+}
+function notifyTelegram(text){ sendTelegram(text).catch(()=>{}); }
+
+// API: Ghi nhan truy cap -> bao Telegram (client goi 1 lan / session trinh duyet)
+app.post('/api/track-visit', async (req,res)=>{
+  try{
+    const {username, email, domain} = req.body || {};
+    const name = (username || '').toString().trim() || 'Khách chưa đăng nhập';
+    const mail = (email || '').toString().trim() || '—';
+    notifyTelegram('👀 <b>CÓ NGƯỜI TRUY CẬP</b>\n👤 Tên: ' + escapeHtml(name) + '\n📧 Email: ' + escapeHtml(mail) + '\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req, domain)));
+    res.json({ok:true});
+  }catch(e){ res.json({ok:true}); }
+});
+
+// API: Ghi nhan user moi dang ky -> bao Telegram (client goi ngay sau signUp thanh cong)
+app.post('/api/track-signup', async (req,res)=>{
+  try{
+    const {username, email, domain} = req.body || {};
+    notifyTelegram('🆕 <b>USER MỚI ĐĂNG KÝ</b>\n👤 Tên: ' + escapeHtml(username || '—') + '\n📧 Email: ' + escapeHtml(email || '—') + '\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req, domain)));
+    res.json({ok:true});
+  }catch(e){ res.json({ok:true}); }
+});
+
+
 // ===================== MODULAR GAME SYSTEM - V3 UPGRADE =====================
 // Thêm vào để hỗ trợ caro, bầu cua dùng chung ví
 import fs from 'fs';
@@ -613,6 +675,8 @@ app.post('/api/withdrawals/request', async (req,res)=>{
     
     if(error) return res.status(500).json({error:error.message});
     
+    // Bao Telegram: yeu cau rut tien (fire-and-forget, profile da co san)
+    notifyTelegram('💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml(profile.username || '—') + '\n📧 Email: ' + escapeHtml(profile.email || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' xu\n🏦 Ngân hàng: ' + escapeHtml(finalBankName) + ' - STK: ' + escapeHtml(finalBankAccount) + ' (Chủ TK: ' + escapeHtml(finalAccountHolder) + ')\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req)));
     res.json({ok:true, withdrawal:data, message:'Đã tạo lệnh rút tiền, vui lòng chờ admin duyệt'});
   }catch(e){ res.status(500).json({error:e.message}); }
 });
@@ -928,6 +992,10 @@ app.post('/api/deposit/create', async (req, res) => {
       console.log('Deposit create error:', error.message);
       // Neu bang chua ton tai, thu tao bang tam thoi bang cach return truc tiep
       // Van tra ve thong tin de frontend hien thi
+      // Bao Telegram ca khi insert DB that bai (nguoi dung van nhan duoc thong tin chuyen khoan)
+      getProfileById(userId).then(function(prof){
+        notifyTelegram('💰 <b>YÊU CẦU NẠP TIỀN</b>\n👤 Tên: ' + escapeHtml((prof && prof.username) || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' VND\n🏦 Mã chuyển khoản: ' + escapeHtml(transferContent) + '\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req)));
+      }).catch(function(){});
       return res.json({
         id: depositId,
         userId,
@@ -943,6 +1011,10 @@ app.post('/api/deposit/create', async (req, res) => {
       });
     }
 
+    // Bao Telegram: yeu cau nap tien (fire-and-forget)
+    getProfileById(userId).then(function(prof){
+      notifyTelegram('💰 <b>YÊU CẦU NẠP TIỀN</b>\n👤 Tên: ' + escapeHtml((prof && prof.username) || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' VND\n🏦 Mã chuyển khoản: ' + escapeHtml(transferContent) + '\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req)));
+    }).catch(function(){});
     res.json({
       id: data.id,
       userId,
@@ -1263,6 +1335,10 @@ app.post('/api/rooms/create', async (req,res)=>{
   await supabase.from('room_players').insert({room_id:id, user_id:hostId, username, ticket: null, ticket_color: '#ff6b35', is_bot:false, is_demo: !!isDemo});
   if(!global.modularRooms) global.modularRooms = new Map();
   global.modularRooms.set(id, {gameId:'caro', players:[{userId:hostId, username, isHost:true}], pot: betAmount||0, bets:{}, board: Array(15).fill(0).map(()=>Array(15).fill('')), status:'waiting', betAmount});
+  // Bao Telegram: co phong moi (fire-and-forget, khong chan response)
+  getProfileById(hostId).then(function(prof){
+    notifyTelegram('🎲 <b>PHÒNG MỚI ĐƯỢC TẠO</b>\n👤 Chủ phòng: ' + escapeHtml((prof && prof.username) || username || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n🎲 Tên phòng: ' + escapeHtml(name || (data && data.name) || id) + '\n💰 Tiền cược: ' + Number(betAmount||0).toLocaleString() + ' xu\n👥 Tối đa: ' + (maxPlayers || '—') + ' người\n🎮 Loại game: ' + escapeHtml(gameType || gameId || 'loto') + (isDemo ? ' (DEMO)' : '') + '\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req)));
+  }).catch(function(){});
   res.json(data);
 });
 
@@ -1275,54 +1351,42 @@ app.get('/api/rooms', async (req,res)=>{
     // Lọc phòng đang hoạt động (chưa finished hoặc finished trong 5 phút gần đây để vẫn hiện)
     const now = new Date();
     const activeRooms = [];
-
-    // ===== FIX (khoi phuc): map phong -> tap userId THAT SU dang o trong phong =====
-    // = socket dang join phong + nguoi vua rot mang trong grace reconnect (5 lan x 60s = 5 phut).
-    // room_players trong DB KHONG bi xoa khi tat tab / rot mang / server restart nen KHONG dung no
-    // de quyet phong co nguoi hay khong - do la ly do phong cu hien mai o lobby.
-    const presentByRoom = new Map();
-    const _addPresent = (rid, uid)=>{ if(!rid || !uid) return; if(!presentByRoom.has(rid)) presentByRoom.set(rid, new Set()); presentByRoom.get(rid).add(uid); };
-    try{
-      for(const [rid, sids] of io.sockets.adapter.rooms){
-        for(const sid of sids){
-          const s = io.sockets.sockets.get(sid);
-          if(s && s.data && s.data.userId) _addPresent(rid, s.data.userId);
-        }
-      }
-    }catch(e){ console.log('[GET-ROOMS] presence scan loi', e.message); }
-    const _graceMs = MAX_RECONNECT_ATTEMPTS * RECONNECT_GRACE_MS; // 5 x 60s = 5 phut
-    try{
-      for(const entry of reconnectingPlayers.values()){
-        if(!entry || !entry.roomId || !entry.userId) continue;
-        if(entry.disconnectedAt && (Date.now() - entry.disconnectedAt) > _graceMs) continue;
-        _addPresent(entry.roomId, entry.userId);
-      }
-    }catch(e){ console.log('[GET-ROOMS] grace scan loi', e.message); }
     
     for(const room of rooms || []){
       // Bỏ phòng SOLO? Giữ lại phòng riêng thôi, bỏ SOLO khỏi danh sách chung
       if(room.id && room.id.startsWith('SOLO-')) continue;
-      // ===== FIX (khoi phuc): chi dem NGUOI THAT dang o trong phong =====
-      // room_players trong DB chi dung lay metadata (is_demo...), KHONG dung de quyet phong co nguoi.
-      // Neu query room_players loi thi players=[] (KHONG ket luan phong trong, KHONG xoa phong).
+      // Lấy số người chơi - NEU QUERY LOI thi KHONG xoa phong, KHONG ket luan phong trong.
+      // Truoc day players=null (do loi) bi tinh la 0 nguoi -> GET /api/rooms XOA LUON phong dang co nguoi.
       const {data: players, error: playersError} = await supabase.from('room_players').select('user_id, is_bot, is_demo').eq('room_id', room.id);
       if(playersError){
-        console.log(`[GET-ROOMS] Khong doc duoc players cua phong ${room.id}, dung presence de quyet (KHONG xoa):`, playersError.message);
+        console.log(`[GET-ROOMS] Khong doc duoc players cua phong ${room.id}, bo qua lan nay (KHONG xoa):`, playersError.message);
+        continue;
       }
-      const presentIds = presentByRoom.get(room.id) || new Set();
-      const presentCount = presentIds.size;
-      const realPlayers = (players || []).filter(p=>!p.is_bot);
+      // ===== HIEN THI THEO NGUOI DANG ONLINE THAT (socket) =====
+      // room_players trong DB khong duoc don khi nguoi choi tat app / mat mang ->
+      // dem theo DB se hien phong ma (khong con ai nhung van hien), va truoc day
+      // GET /api/rooms con XOA phong khi dem = 0. Gio lay nguon su that la socket dang join phong.
+      let presentIds = new Set();
+      try{
+        const socketsInRoom = await io.in(room.id).fetchSockets();
+        for(const s of socketsInRoom){ if(s.data && s.data.userId) presentIds.add(s.data.userId); }
+      }catch(e){}
+      const realPlayers = (players || []).filter(p=>!p.is_bot && presentIds.has(p.user_id));
+      const totalPlayers = (players || []).filter(p=>presentIds.has(p.user_id)).length;
 
       // Phong finished qua 10 phut chi an khi khong con nguoi that nao - con nguoi cho van sau thi van hien.
       if(room.status === 'finished'){
         const updatedAt = room.updated_at ? new Date(room.updated_at) : new Date(room.created_at);
         const diffMinutes = (now - updatedAt) / 1000 / 60;
-        if(diffMinutes > 10 && presentCount === 0) continue;
+        if(diffMinutes > 10 && realPlayers.length === 0) continue;
       }
 
-      // KHONG con nguoi that trong phong (socket dang join + grace reconnect) -> AN khoi danh sach,
-      // KHONG XOA phong khoi DB. Phong van ton tai de nguoi choi vao lai / host quay lai.
-      if(presentCount === 0){
+      // KHONG xoa phong trong GET /api/rooms nua - chi an phong khong con ai online.
+      if(totalPlayers === 0){
+        continue;
+      }
+      // Nếu chỉ toàn bot mà không có người thật -> không hiện trong danh sách chung
+      if(realPlayers.length === 0){
         continue;
       }
       // Lấy tiến trình từ activeGames
@@ -1347,9 +1411,9 @@ app.get('/api/rooms', async (req,res)=>{
         name: room.name || 'Phòng '+room.id,
         hasPassword: !!(room.password),
         has_password: !!(room.password),
-        playerCount: presentCount,
-        realPlayersCount: presentCount,
-        totalPlayers: presentCount,
+        playerCount: realPlayers.length,
+        realPlayersCount: realPlayers.length,
+        totalPlayers: totalPlayers,
         maxPlayers: 10, // ép tất cả phòng lên 10 người
         bet_amount: room.bet_amount || room.bet || 0,
         isDemoRoom: (players || []).filter(p=>!p.is_bot).length ? !(players || []).some(p=>!p.is_bot && !p.is_demo) : null,

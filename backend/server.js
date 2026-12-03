@@ -262,7 +262,11 @@ async function getProfileById(userId){
         console.log('[getProfileById] auth.admin.getUserById error:', authErr.message);
       } else {
         email = userData?.user?.email || null;
-        if(email){
+        // Uu tien username nguoi dung nhap luc dang ky (luu trong user_metadata) truoc khi fallback ve email prefix
+        const metaName = (userData?.user?.user_metadata?.username || userData?.user?.user_metadata?.display_name || '').toString().trim();
+        if(metaName){
+          baseUsername = metaName.replace(/[^a-zA-Z0-9_]/g,'').slice(0,20) || baseUsername;
+        } else if(email){
           baseUsername = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g,'').slice(0,20) || baseUsername;
         }
         console.log('[getProfileById] Got auth email:', email, 'baseUsername:', baseUsername);
@@ -522,22 +526,21 @@ app.post('/api/profile/change-password', async (req,res)=>{
     res.json({ok:true, message:'Đổi mật khẩu thành công'});
   }catch(e){ res.status(500).json({error:e.message}); }
 });
-
-// Doi ten hien thi (tab Thay doi thong tin) - dung SERVICE_KEY nhu change-password de khong bi RLS chan
+// ===== DOI TEN HIEN THI (khong doi email, khong can xac thuc lai) =====
 app.post('/api/profile/change-username', async (req,res)=>{
   try{
     const {userId, username} = req.body;
     if(!userId || !username) return res.status(400).json({error:'Missing params'});
-    const name = String(username).trim().replace(/\s+/g,' ').slice(0,30);
-    if(name.length < 2) return res.status(400).json({error:'Tên hiển thị phải từ 2 ký tự'});
-    const {data, error} = await supabase.from('profiles').update({username: name}).eq('id', userId).select().single();
-    if(error){
-      if(error.code === '23505') return res.status(400).json({error:'Tên hiển thị này đã có người dùng, chọn tên khác'});
-      return res.status(500).json({error:error.message});
-    }
-    // Dong bo ca user_metadata de cac cho fallback (getProfileById) dung ten moi
-    try{ await supabase.auth.admin.updateUserById(userId, {user_metadata: {username: name, display_name: name}}); }catch(e){}
-    res.json({ok:true, profile:data});
+    const clean = String(username).trim();
+    if(clean.length < 2) return res.status(400).json({error:'Tên hiển thị quá ngắn (tối thiểu 2 ký tự)'});
+    if(clean.length > 20) return res.status(400).json({error:'Tên hiển thị tối đa 20 ký tự'});
+    if(!/^[a-zA-Z0-9_\u00C0-\u1EF9 ]+$/.test(clean)) return res.status(400).json({error:'Tên chỉ được chứa chữ, số, dấu gạch dưới và khoảng trắng'});
+    const {data: existing, error: checkErr} = await supabase.from('profiles').select('id').eq('username', clean).neq('id', userId).maybeSingle();
+    if(checkErr) return res.status(500).json({error:checkErr.message});
+    if(existing) return res.status(409).json({error:'Tên này đã có người dùng, chọn tên khác'});
+    const {data, error} = await supabase.from('profiles').update({username: clean}).eq('id', userId).select('id, username').single();
+    if(error) return res.status(500).json({error:error.message});
+    res.json({ok:true, message:'Đổi tên thành công', username: data.username});
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
@@ -1272,40 +1275,56 @@ app.get('/api/rooms', async (req,res)=>{
     // Lọc phòng đang hoạt động (chưa finished hoặc finished trong 5 phút gần đây để vẫn hiện)
     const now = new Date();
     const activeRooms = [];
+
+    // ===== FIX (khoi phuc): map phong -> tap userId THAT SU dang o trong phong =====
+    // = socket dang join phong + nguoi vua rot mang trong grace reconnect (5 lan x 60s = 5 phut).
+    // room_players trong DB KHONG bi xoa khi tat tab / rot mang / server restart nen KHONG dung no
+    // de quyet phong co nguoi hay khong - do la ly do phong cu hien mai o lobby.
+    const presentByRoom = new Map();
+    const _addPresent = (rid, uid)=>{ if(!rid || !uid) return; if(!presentByRoom.has(rid)) presentByRoom.set(rid, new Set()); presentByRoom.get(rid).add(uid); };
+    try{
+      for(const [rid, sids] of io.sockets.adapter.rooms){
+        for(const sid of sids){
+          const s = io.sockets.sockets.get(sid);
+          if(s && s.data && s.data.userId) _addPresent(rid, s.data.userId);
+        }
+      }
+    }catch(e){ console.log('[GET-ROOMS] presence scan loi', e.message); }
+    const _graceMs = MAX_RECONNECT_ATTEMPTS * RECONNECT_GRACE_MS; // 5 x 60s = 5 phut
+    try{
+      for(const entry of reconnectingPlayers.values()){
+        if(!entry || !entry.roomId || !entry.userId) continue;
+        if(entry.disconnectedAt && (Date.now() - entry.disconnectedAt) > _graceMs) continue;
+        _addPresent(entry.roomId, entry.userId);
+      }
+    }catch(e){ console.log('[GET-ROOMS] grace scan loi', e.message); }
     
     for(const room of rooms || []){
       // Bỏ phòng SOLO? Giữ lại phòng riêng thôi, bỏ SOLO khỏi danh sách chung
       if(room.id && room.id.startsWith('SOLO-')) continue;
-      // Lấy số người chơi - NEU QUERY LOI thi KHONG xoa phong, KHONG ket luan phong trong.
-      // Truoc day players=null (do loi) bi tinh la 0 nguoi -> GET /api/rooms XOA LUON phong dang co nguoi.
+      // ===== FIX (khoi phuc): chi dem NGUOI THAT dang o trong phong =====
+      // room_players trong DB chi dung lay metadata (is_demo...), KHONG dung de quyet phong co nguoi.
+      // Neu query room_players loi thi players=[] (KHONG ket luan phong trong, KHONG xoa phong).
       const {data: players, error: playersError} = await supabase.from('room_players').select('user_id, is_bot, is_demo').eq('room_id', room.id);
       if(playersError){
-        console.log(`[GET-ROOMS] Khong doc duoc players cua phong ${room.id}, bo qua lan nay (KHONG xoa):`, playersError.message);
-        continue;
+        console.log(`[GET-ROOMS] Khong doc duoc players cua phong ${room.id}, dung presence de quyet (KHONG xoa):`, playersError.message);
       }
+      const presentIds = presentByRoom.get(room.id) || new Set();
+      const presentCount = presentIds.size;
       const realPlayers = (players || []).filter(p=>!p.is_bot);
-      const totalPlayers = (players || []).length;
 
       // Phong finished qua 10 phut chi an khi khong con nguoi that nao - con nguoi cho van sau thi van hien.
       if(room.status === 'finished'){
         const updatedAt = room.updated_at ? new Date(room.updated_at) : new Date(room.created_at);
         const diffMinutes = (now - updatedAt) / 1000 / 60;
-        if(diffMinutes > 10 && realPlayers.length === 0) continue;
+        if(diffMinutes > 10 && presentCount === 0) continue;
       }
 
-      // ===== FIX: CHI XOA PHONG KHI CHAC CHAN TRONG (query thanh cong + 0 rows) =====
-      if(totalPlayers === 0){
-        // Xóa phòng rác khỏi DB (không block luồng chính)
-        supabase.from('rooms').delete().eq('id', room.id).then(()=> {
-          console.log(`[CLEANUP-GET] Xóa phòng trống ${room.id} (0 players)`);
-        }).catch(()=>{});
+      // KHONG con nguoi that trong phong (socket dang join + grace reconnect) -> AN khoi danh sach,
+      // KHONG XOA phong khoi DB. Phong van ton tai de nguoi choi vao lai / host quay lai.
+      if(presentCount === 0){
         continue;
       }
-      // Nếu chỉ toàn bot mà không có người thật -> không hiện trong danh sách chung
-      if(realPlayers.length === 0){
-        continue;
-      }
-      
       // Lấy tiến trình từ activeGames
       let drawnCount = 0;
       let progress = 0;
@@ -1328,9 +1347,9 @@ app.get('/api/rooms', async (req,res)=>{
         name: room.name || 'Phòng '+room.id,
         hasPassword: !!(room.password),
         has_password: !!(room.password),
-        playerCount: realPlayers.length,
-        realPlayersCount: realPlayers.length,
-        totalPlayers: totalPlayers,
+        playerCount: presentCount,
+        realPlayersCount: presentCount,
+        totalPlayers: presentCount,
         maxPlayers: 10, // ép tất cả phòng lên 10 người
         bet_amount: room.bet_amount || room.bet || 0,
         isDemoRoom: (players || []).filter(p=>!p.is_bot).length ? !(players || []).some(p=>!p.is_bot && !p.is_demo) : null,

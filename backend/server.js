@@ -663,6 +663,12 @@ app.post('/api/withdrawals/request', async (req,res)=>{
     const profile = await getProfileById(userId);
     if(!profile) return res.status(404).json({error:'User not found'});
     if(profile.is_banned) return res.status(403).json({error:'Tài khoản bị khóa, không thể rút tiền'});
+
+    // CHAN TAO LENH MOI khi dang co 1 lenh rut cho duyet (server chan that - client co the bi goi API truc tiep)
+    const {data: existingPending} = await supabase.from('withdrawals').select('id, amount, created_at').eq('user_id', userId).eq('status', 'pending').limit(1);
+    if(existingPending && existingPending.length > 0){
+      return res.status(400).json({error:`Bạn đang có 1 lệnh rút tiền đang chờ duyệt (${Number(existingPending[0].amount).toLocaleString()} xu). Vui lòng chờ admin xử lý xong rồi mới tạo lệnh mới.`});
+    }
     
     const realBalance = profile.balance || 0;
     const totalDeposited = profile.total_deposited || 0;
@@ -756,6 +762,19 @@ app.get('/api/admin/withdrawals', async (req,res)=>{
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
+// Lay 1 lenh rut kem SO DU THUC TE hien tai cua user (admin mo modal Xu ly -> kiem tra ngay, truoc khi quet QR chuyen khoan)
+app.get('/api/admin/withdrawals/:id', async (req,res)=>{
+  try{
+    const {adminId} = req.query;
+    const adminProfile = await getProfileById(adminId);
+    if(!isAdmin(adminProfile)) return res.status(403).json({error:'Forbidden'});
+    const {id} = req.params;
+    const {data: wd, error} = await supabase.from('withdrawals').select('*, profiles!withdrawals_user_id_fkey(username, email, balance, demo_balance)').eq('id', id).single();
+    if(error || !wd) return res.status(404).json({error:'Withdrawal not found'});
+    res.json(wd);
+  }catch(e){ res.status(500).json({error:e.message}); }
+});
+
 app.post('/api/admin/withdrawals/:id/approve', async (req,res)=>{
   try{
     const {id} = req.params;
@@ -769,7 +788,8 @@ app.post('/api/admin/withdrawals/:id/approve', async (req,res)=>{
     
     const profile = await getProfileById(wd.user_id);
     if(!profile) return res.status(404).json({error:'User not found'});
-    if((profile.balance || 0) < wd.amount) return res.status(400).json({error:'User không đủ số dư thật'});
+    // KIEM TRA LAI SO DU THUC TE ngay luc admin bam Duyet (user co the da choi thua het sau khi tao lenh)
+    if((profile.balance || 0) < wd.amount) return res.status(400).json({error:'INSUFFICIENT_BALANCE', message:`User ${profile.username || ''} chỉ còn ${(profile.balance || 0).toLocaleString()} xu thật, không đủ cho lệnh rút ${wd.amount.toLocaleString()} xu.`, currentBalance: profile.balance || 0, needed: wd.amount, shortfall: wd.amount - (profile.balance || 0), username: profile.username || '', email: profile.email || ''});
     
     // Deduct real balance
     const newBalance = (profile.balance || 0) - wd.amount;

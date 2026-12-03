@@ -61,11 +61,33 @@ function formatVnTime(d){
 async function sendTelegram(text){
   try{
     if(!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) return;
-    await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
+    const url = `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`;
+    const res = await fetch(url, {
       method:'POST',
       headers:{'Content-Type':'application/json'},
       body: JSON.stringify({chat_id: TELEGRAM_CHAT_ID, text, parse_mode:'HTML', disable_web_page_preview:true})
     });
+    // FIX RUT TIEN MAT TIN: truoc day khong kiem tra response - Telegram tra 400
+    // (loi parse HTML / rate limit) thi tin mat lang, khong co log. Gio log ro + retry.
+    if(!res.ok){
+      let body = '';
+      try{ body = await res.text(); }catch(e){}
+      console.log('[TELEGRAM] send fail HTTP ' + res.status + ': ' + String(body).slice(0,300));
+      // Retry dang plain text (bo tag HTML) - dam bao tin van toi duoc neu loi do parse HTML
+      try{
+        const plain = String(text).replace(/<[^>]*>/g, '');
+        const res2 = await fetch(url, {
+          method:'POST',
+          headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({chat_id: TELEGRAM_CHAT_ID, text: plain, disable_web_page_preview:true})
+        });
+        if(!res2.ok){
+          let body2 = '';
+          try{ body2 = await res2.text(); }catch(e){}
+          console.log('[TELEGRAM] retry plain fail HTTP ' + res2.status + ': ' + String(body2).slice(0,300));
+        }
+      }catch(e2){ console.log('[TELEGRAM] retry fail:', e2.message); }
+    }
   }catch(e){ console.log('[TELEGRAM] send fail:', e.message); }
 }
 function notifyTelegram(text){ sendTelegram(text).catch(()=>{}); }

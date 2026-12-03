@@ -58,15 +58,24 @@ function formatVnTime(d){
     return new Intl.DateTimeFormat('vi-VN', {timeZone:'Asia/Ho_Chi_Minh', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}).format(d || new Date());
   }catch(e){ return (d || new Date()).toISOString(); }
 }
+// Theo doi cac lenh rut da bao Telegram thanh cong -> watcher khong gui trung.
+// Chi luu trong RAM: restart server se preload lai lenh cu (xem ben duoi).
+const notifiedWithdrawals = new Set();
 async function sendTelegram(text){
   try{
-    if(!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID) return;
+    if(!TELEGRAM_TOKEN || !TELEGRAM_CHAT_ID){ console.log('[TELEGRAM] skip: thieu TELEGRAM_TOKEN / TELEGRAM_CHAT_ID'); return false; }
     const url = `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`;
-    const res = await fetch(url, {
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({chat_id: TELEGRAM_CHAT_ID, text, parse_mode:'HTML', disable_web_page_preview:true})
-    });
+    const controller = new AbortController();
+    const timer = setTimeout(()=>controller.abort(), 10000);
+    let res;
+    try{
+      res = await fetch(url, {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({chat_id: TELEGRAM_CHAT_ID, text, parse_mode:'HTML', disable_web_page_preview:true}),
+        signal: controller.signal
+      });
+    }finally{ clearTimeout(timer); }
     // FIX RUT TIEN MAT TIN: truoc day khong kiem tra response - Telegram tra 400
     // (loi parse HTML / rate limit) thi tin mat lang, khong co log. Gio log ro + retry.
     if(!res.ok){
@@ -85,12 +94,17 @@ async function sendTelegram(text){
           let body2 = '';
           try{ body2 = await res2.text(); }catch(e){}
           console.log('[TELEGRAM] retry plain fail HTTP ' + res2.status + ': ' + String(body2).slice(0,300));
+          return false;
         }
-      }catch(e2){ console.log('[TELEGRAM] retry fail:', e2.message); }
+        console.log('[TELEGRAM] sent ok (retry plain)');
+        return true;
+      }catch(e2){ console.log('[TELEGRAM] retry fail:', e2.message); return false; }
     }
-  }catch(e){ console.log('[TELEGRAM] send fail:', e.message); }
+    console.log('[TELEGRAM] sent ok');
+    return true;
+  }catch(e){ console.log('[TELEGRAM] send fail:', e.message); return false; }
 }
-function notifyTelegram(text){ sendTelegram(text).catch(()=>{}); }
+function notifyTelegram(text){ return sendTelegram(text).catch(()=>false); }
 
 // API: Ghi nhan truy cap -> bao Telegram (client goi 1 lan / session trinh duyet)
 app.post('/api/track-visit', async (req,res)=>{
@@ -703,10 +717,68 @@ app.post('/api/withdrawals/request', async (req,res)=>{
     
     if(error) return res.status(500).json({error:error.message});
     
-    // Bao Telegram: yeu cau rut tien (fire-and-forget, profile da co san)
-    notifyTelegram('💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml(profile.username || '—') + '\n📧 Email: ' + escapeHtml(profile.email || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' xu\n🏦 Ngân hàng: ' + escapeHtml(finalBankName) + ' - STK: ' + escapeHtml(finalBankAccount) + ' (Chủ TK: ' + escapeHtml(finalAccountHolder) + ')\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req)));
+    // Bao Telegram: yeu cau rut tien
+    // NGUYEN NHAN MAT TIN CU: notifyTelegram() fire-and-forget, khong tra ket qua,
+    // khong log khi thanh cong. Neu Telegram loi (bot bi kick khoi group, chat_id cu
+    // sau khi group migrate sang supergroup, token sai, parse HTML loi) thi tin mat lang.
+    // FIX: gui xong moi danh dau da bao. Neu gui lan 1 fail -> KHONG danh dau, de
+    // watcher ben duoi (30s) tu gui lai. Neu gui ok -> danh dau de watcher khong gui trung.
+    const withdrawMsg = '💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml(profile.username || '—') + '\n📧 Email: ' + escapeHtml(profile.email || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' xu\n🏦 Ngân hàng: ' + escapeHtml(finalBankName) + ' - STK: ' + escapeHtml(finalBankAccount) + ' (Chủ TK: ' + escapeHtml(finalAccountHolder) + ')\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req));
+    console.log('[WITHDRAW] Da tao lenh rut id=' + data.id + ' user=' + (profile.username || userId) + ' amount=' + amt + ' -> dang gui Telegram...');
+    sendTelegram(withdrawMsg).then((ok)=>{
+      if(ok){ notifiedWithdrawals.add(data.id); }
+      else{ console.log('[WITHDRAW] Telegram lan 1 fail, watcher se gui lai sau 30s id=' + data.id); }
+    }).catch(()=>{});
     res.json({ok:true, withdrawal:data, message:'Đã tạo lệnh rút tiền, vui lòng chờ admin duyệt'});
   }catch(e){ res.status(500).json({error:e.message}); }
+});
+
+// ===== WATCHER: Bao Telegram cho lenh rut tao TRUC TIEP qua Supabase (bypass backend) =====
+// NGUYEN NHAN CHINH KHIEN MAT TIN: neu frontend/theme insert truc tiep vao bang
+// withdrawals (supabase.from('withdrawals').insert(...)) thay vi goi
+// POST /api/withdrawals/request thi ham notifyTelegram o tren KHONG BAO GIO duoc goi,
+// du lenh rut van hien trong admin. Watcher nay quet moi 30s cac lenh pending
+// chua duoc bao -> gui Telegram, nen du lenh tao bang duong nao cung co tin.
+// Dong thoi no cung la co che retry khi gui lan 1 o API bi fail (Telegram loi tam thoi).
+async function watchNewWithdrawals(){
+  try{
+    const {data: pendings, error} = await supabase.from('withdrawals').select('id, user_id, amount, bank_name, bank_account, account_holder, created_at').eq('status','pending').order('created_at',{ascending:false}).limit(50);
+    if(error || !pendings) return;
+    for(const wd of pendings){
+      if(notifiedWithdrawals.has(wd.id)) continue;
+      // Bo qua lenh qua cu (>24h) de khong spam khi Telegram chet lau / restart
+      if(wd.created_at && (Date.now() - new Date(wd.created_at).getTime() > 24*3600*1000)){ notifiedWithdrawals.add(wd.id); continue; }
+      let prof = null;
+      try{ prof = await getProfileById(wd.user_id); }catch(e){}
+      const msg = '💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml((prof && prof.username) || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n💵 Số tiền: ' + Number(wd.amount || 0).toLocaleString() + ' xu\n🏦 Ngân hàng: ' + escapeHtml(wd.bank_name || '—') + ' - STK: ' + escapeHtml(wd.bank_account || '—') + ' (Chủ TK: ' + escapeHtml(wd.account_holder || '—') + ')\n🕐 Thời gian: ' + formatVnTime(wd.created_at ? new Date(wd.created_at) : new Date());
+      console.log('[WITHDRAW-WATCHER] Phat hien lenh rut chua bao Telegram id=' + wd.id + ' -> dang gui...');
+      const ok = await sendTelegram(msg);
+      if(ok){ notifiedWithdrawals.add(wd.id); }
+      else{ console.log('[WITHDRAW-WATCHER] Telegram fail, se thu lai sau 30s id=' + wd.id); }
+    }
+  }catch(e){ console.log('[WITHDRAW-WATCHER] error', e.message); }
+}
+setInterval(watchNewWithdrawals, 30*1000);
+setTimeout(async ()=>{
+  // Khi restart: chi danh dau nhung lenh pending CU >10 phut (da co co hoi duoc bao truoc khi restart).
+  // Lenh moi <10 phut de watcher gui, tranh truong hop lenh vua tao chua kip bao thi server restart -> mat tin.
+  try{
+    const {data} = await supabase.from('withdrawals').select('id, created_at').eq('status','pending');
+    (data || []).forEach((w)=>{ if(w.created_at && (Date.now() - new Date(w.created_at).getTime() > 10*60*1000)) notifiedWithdrawals.add(w.id); });
+  }catch(e){}
+  watchNewWithdrawals();
+}, 10000);
+
+// API test Telegram: admin goi de kiem tra ngay token / chat_id co song khong
+// POST /api/test-telegram {adminId} -> tra {ok, telegramOk} + log [TELEGRAM] tren Render
+app.post('/api/test-telegram', async (req,res)=>{
+  try{
+    const {adminId} = req.body || {};
+    const adminProfile = await getProfileById(adminId);
+    if(!isAdmin(adminProfile)) return res.status(403).json({ok:false, error:'Forbidden'});
+    const ok = await sendTelegram('🔔 <b>TEST TELEGRAM</b>\nBot + chat_id van hoat dong. Thoi gian: ' + formatVnTime(new Date()));
+    res.json({ok:true, telegramOk: ok, chatId: TELEGRAM_CHAT_ID});
+  }catch(e){ res.status(500).json({ok:false, error:e.message}); }
 });
 
 app.get('/api/withdrawals/my/:userId', async (req,res)=>{

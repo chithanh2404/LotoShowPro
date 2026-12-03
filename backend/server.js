@@ -262,14 +262,7 @@ async function getProfileById(userId){
         console.log('[getProfileById] auth.admin.getUserById error:', authErr.message);
       } else {
         email = userData?.user?.email || null;
-        // FIX: uu tien ten hien thi nguoi dung nhap luc dang ky (theme gui kem trong user_metadata khi signUp).
-        // Truoc day chi lay email -> baseUsername = email.split('@')[0] nen ten hien thi thanh email trim @xxx.
-        // Ten tu metadata giu dau tieng Viet + khoang trang (vd "Van Tin"); chi khi metadata rong moi fallback email.
-        const meta = userData?.user?.user_metadata || {};
-        const metaName = String(meta.username || meta.display_name || meta.full_name || '').trim();
-        if(metaName){
-          baseUsername = metaName.replace(/\s+/g,' ').slice(0,30) || baseUsername;
-        } else if(email){
+        if(email){
           baseUsername = email.split('@')[0].replace(/[^a-zA-Z0-9_]/g,'').slice(0,20) || baseUsername;
         }
         console.log('[getProfileById] Got auth email:', email, 'baseUsername:', baseUsername);
@@ -1258,8 +1251,7 @@ app.get('/api/rooms', async (req,res)=>{
     const {data: rooms, error} = await supabase.from('rooms').select('*').order('created_at', {ascending:false}).limit(100);
     if(error) return res.status(500).json({error: error.message});
     
-    // Lọc phòng đang hoạt động (chưa finished hoặc finished trong 5 phút gần đây để vẫn hiện)
-    const now = new Date();
+    // Chi hien phong dang that su co nguoi that co mat (socket dang join phong hoac trong grace reconnect)
     const activeRooms = [];
     
     for(const room of rooms || []){
@@ -1274,15 +1266,13 @@ app.get('/api/rooms', async (req,res)=>{
       }
       const realPlayers = (players || []).filter(p=>!p.is_bot);
       const totalPlayers = (players || []).length;
+      // CHI DEM NGUOI DANG THAT SU CO MAT. Dong room_players co the la ghe giu (keepSeat) cua nguoi
+      // da roi di - dem theo dong lam phong trong van hien 3/10, 5/10 du khong ai choi.
+      // Ca phong finished <10 phut cung an neu khong con ai co mat (thay luat cu chi an finished >10 phut).
+      const presentIds = getPresentUserIds(room.id);
+      const presentCount = realPlayers.filter(p => presentIds.has(p.user_id)).length;
 
-      // Phong finished qua 10 phut chi an khi khong con nguoi that nao - con nguoi cho van sau thi van hien.
-      if(room.status === 'finished'){
-        const updatedAt = room.updated_at ? new Date(room.updated_at) : new Date(room.created_at);
-        const diffMinutes = (now - updatedAt) / 1000 / 60;
-        if(diffMinutes > 10 && realPlayers.length === 0) continue;
-      }
-
-      // ===== FIX: CHI XOA PHONG KHI CHAC CHAN TRONG (query thanh cong + 0 rows) =====
+      // ===== CHI XOA PHONG KHI CHAC CHAN TRONG (query thanh cong + 0 rows) =====
       if(totalPlayers === 0){
         // Xóa phòng rác khỏi DB (không block luồng chính)
         supabase.from('rooms').delete().eq('id', room.id).then(()=> {
@@ -1290,8 +1280,10 @@ app.get('/api/rooms', async (req,res)=>{
         }).catch(()=>{});
         continue;
       }
-      // Nếu chỉ toàn bot mà không có người thật -> không hiện trong danh sách chung
-      if(realPlayers.length === 0){
+      // Khong con ai that su co mat -> AN khoi danh sach, NHUNG KHONG XOA phong:
+      // ghe giu (keepSeat) van con de nguoi choi vao lai dung ve cu bang ID phong.
+      // (Cung thay the luat cu "an phong chi co bot" - phong chi co bot thi presentCount = 0.)
+      if(presentCount === 0){
         continue;
       }
       
@@ -1317,8 +1309,8 @@ app.get('/api/rooms', async (req,res)=>{
         name: room.name || 'Phòng '+room.id,
         hasPassword: !!(room.password),
         has_password: !!(room.password),
-        playerCount: realPlayers.length,
-        realPlayersCount: realPlayers.length,
+        playerCount: presentCount,
+        realPlayersCount: presentCount,
         totalPlayers: totalPlayers,
         maxPlayers: 10, // ép tất cả phòng lên 10 người
         bet_amount: room.bet_amount || room.bet || 0,
@@ -1561,6 +1553,27 @@ const RECONNECT_GRACE_MS = 60000; // 60s / lan - app bi kill mo lai thuong mat >
 const MAX_RECONNECT_ATTEMPTS = 5; // tong 5x60s = 5 phut cho vao lai
 
 function getReconnectKey(roomId, userId){ return `${roomId}:${userId}`; }
+// Nguoi that su dang co mat trong phong: socket dang join phong HOAC dang trong grace reconnect.
+// Khong dem theo dong room_players vi ghe giu (keepSeat) ton tai sau khi nguoi choi da roi di,
+// nen dem theo dong lam phong trong van hien 3/10, 5/10 du khong ai choi.
+function getPresentUserIds(roomId){
+  const ids = new Set();
+  try{
+    const sids = io.sockets.adapter.rooms.get(roomId);
+    if(sids){
+      for(const sid of sids){
+        const s = io.sockets.sockets.get(sid);
+        const uid = s && s.data && s.data.userId;
+        if(uid) ids.add(uid);
+      }
+    }
+  }catch(e){}
+  // Dang mat mang tam, trong grace 5 phut - van tinh la co mat de phong khoi nhap nhay khoi danh sach
+  for(const entry of reconnectingPlayers.values()){
+    if(entry && entry.roomId === roomId && entry.userId) ids.add(entry.userId);
+  }
+  return ids;
+}
 
 async function finalizeForfeitAndKick(roomId, userId, username){
   try{

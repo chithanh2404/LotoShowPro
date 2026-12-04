@@ -1762,6 +1762,7 @@ function onWinLimitPlayerLeft(roomId, leftUserId){
 
 // ===== RECONNECT GRACE - tự động thử lại 3 lần trước khi đá =====
 const reconnectingPlayers = new Map();
+const pendingDisconnectTimers = new Map(); // key roomId:userId -> timeout, debounce disconnect 4s de loc nhieu mang thoang qua (doi WiFi/4G, lock man hinh)
 // ===== HELPERS: che do phong (that/demo) + badge san sang + doi cuoc =====
 // Mode phong lay theo HOST: host choi that => phong that, host choi demo => phong demo.
 // Khong cho lan lon that/demo trong cung 1 phong.
@@ -1781,7 +1782,13 @@ function attachReady(roomId, players, hostId){
   return (players || []).map(p => {
     const isHost = host ? p.user_id === host : false;
     const isReady = isHost ? true : (m ? !!m.get(p.user_id) : false);
-    return { ...p, isReady, isHost, readyBadge: isReady,
+    // FIX 1: Server la source of truth cho online - client dong bo _disconnectedPlayers tu day,
+    // chua khoi ve bi ket mo khi player-reconnected bi miss / den sai thu tu.
+    // Bot luon online. Nguoi that online khi khong nam trong reconnectingPlayers VA con socket.
+    const _key = `${roomId}:${p.user_id}`;
+    const isDisconnected = !p.is_bot && reconnectingPlayers.has(_key);
+    const isOnline = p.is_bot ? true : !isDisconnected;
+    return { ...p, isReady, isHost, isOnline, isDisconnected, readyBadge: isReady,
       readyBadgeText: isHost ? '👑 Chủ phòng' : (isReady ? '✅ Đã sẵn sàng' : '⏳ Chưa sẵn sàng') };
   });
 }
@@ -2056,13 +2063,36 @@ function scheduleReconnectCheck(roomId, userId, username){
 
 
 io.on('connection', (socket)=>{
-  console.log('socket connected', socket.id);
+  console.log('socket connected', socket.id, socket.recovered ? '(recovered)' : '');
+  // FIX 3: Socket.IO connectionStateRecovery - neu socket duoc recover (mang chap chon <2 phut) thi
+  // server khong can doi join-room moi. Clear ngay reconnecting state va bao ca phong la da ket noi lai,
+  // neu khong client bi ket o trang thai "mat ket noi" du da online lai.
+  try{
+    if(socket.recovered && socket.data && socket.data.userId && socket.data.roomId){
+      const _rk = getReconnectKey(socket.data.roomId, socket.data.userId);
+      const _rec = reconnectingPlayers.get(_rk);
+      if(_rec){
+        if(_rec.timer) clearTimeout(_rec.timer);
+        reconnectingPlayers.delete(_rk);
+      }
+      const _pt = pendingDisconnectTimers.get(_rk);
+      if(_pt){ clearTimeout(_pt); pendingDisconnectTimers.delete(_rk); }
+      // Re-register socket vao connectedUserSockets (recovery giu socket.id cu, nhung dam bao co mat)
+      if(!connectedUserSockets.has(socket.data.userId)) connectedUserSockets.set(socket.data.userId, new Set());
+      connectedUserSockets.get(socket.data.userId).add(socket.id);
+      io.to(socket.data.roomId).emit('player-reconnected', {userId: socket.data.userId, username: _rec ? _rec.username : 'Người chơi', roomId: socket.data.roomId});
+    }
+  }catch(e){ console.log('recovered cleanup error', e.message); }
+  // FIX 3: Heartbeat tu client (20s) - giu NAT / mobile radio alive, khong broadcast.
+  socket.on('heartbeat', (d)=>{ try{ if(d && d.userId) socket.data.userId = d.userId; if(d && d.roomId) socket.data.roomId = d.roomId; }catch(e){} });
 
   socket.on('join-room', async ({roomId, userId, password, ticket, ticketColor, isDemo, isRejoin})=>{
     const {data: room} = await supabase.from('rooms').select('*').eq('id',roomId).single();
     if(!room) return socket.emit('error','Phòng không tồn tại');
 
     const reconnectKey = getReconnectKey(roomId, userId);
+    // FIX 3: Rejoin trong cua so debounce 4s -> huy timer disconnect cho, khong bao ca phong la mat ket noi.
+    try{ const _ptJ = pendingDisconnectTimers.get(reconnectKey); if(_ptJ){ clearTimeout(_ptJ); pendingDisconnectTimers.delete(reconnectKey); } }catch(e){}
     const isReconnecting = reconnectingPlayers.has(reconnectKey);
     let isRejoinAfterDisconnect = false;
     let isExistingPlayer = false;
@@ -4298,23 +4328,58 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
         if(set.size===0) connectedUserSockets.delete(userId);
       }
       if(!userId || !roomId) return;
-      
-      const username = await getUsernameById(userId) || 'Người chơi';
-      const game = activeGames.get(roomId);
-      const isPlaying = game && game.roomData && (game.roomData.status === 'playing' || game.roomData.status === 'counting');
-      
+      // FIX 3: Neu user van con socket khac trong cung phong (2 tab, reload tao socket moi truoc khi socket cu timeout)
+      // thi KHONG coi la mat ket noi - bo qua disconnect cua socket cu nay.
+      try{
+        if(userId && connectedUserSockets.has(userId) && connectedUserSockets.get(userId).size > 0){
+          console.log(`[DISCONNECT-IGNORED] ${roomId} - ${userId} still has ${connectedUserSockets.get(userId).size} other socket(s), skip`);
+          return;
+        }
+      }catch(e){}
       const key = getReconnectKey(roomId, userId);
       if(reconnectingPlayers.has(key)){
         console.log(`[DISCONNECT] ${roomId} - ${userId} already in reconnecting map, skip duplicate`);
         return;
       }
+      if(pendingDisconnectTimers.has(key)) return; // dang cho debounce
+      // FIX 3: Debounce 4s - doi WiFi/4G, lock mo man hinh, background thoang qua thuong reconnect trong 2-3s.
+      // Neu rejoin / recover trong 4s thi huy timer, khong emit player-disconnected, khong lam mo ve, khong spam toast.
+      // Chi sau 4s van chua reconnect moi thuc su danh dau mat ket noi + bat dau grace.
+      pendingDisconnectTimers.set(key, setTimeout(async ()=>{
+        try{
+          pendingDisconnectTimers.delete(key);
+          // Kiem tra lai: da rejoin trong luc debounce chua?
+          if(reconnectingPlayers.has(key)) return;
+          // Neu da co socket moi (rejoin khong qua join-room ma qua recovery) thi bo qua
+          if(userId && connectedUserSockets.has(userId) && connectedUserSockets.get(userId).size > 0){
+            console.log(`[DISCONNECT-DEBOUNCED-IGNORED] ${roomId} - ${userId} reconnected during debounce`);
+            return;
+          }
+          const username = await getUsernameById(userId) || 'Người chơi';
+          const game = activeGames.get(roomId);
+          const isPlaying = game && game.roomData && (game.roomData.status === 'playing' || game.roomData.status === 'counting');
+          console.log(`[DISCONNECT] ${roomId} - ${userId} (${username}) disconnected (after 4s debounce), starting grace ${MAX_RECONNECT_ATTEMPTS}x${RECONNECT_GRACE_MS}ms, isPlaying=${!!isPlaying}`);
+          // --- phan duoi la logic cu, chi chay sau debounce ---
+          await handleDisconnectAfterDebounce(roomId, userId, username, game, isPlaying, key);
+        }catch(e){ console.log('debounced disconnect error', e.message); }
+      }, 4000));
+      return;
+    }catch(e){ console.log('disconnect error', e.message); }
+  });
+  // Helper tach ra tu logic disconnect cu - chi goi sau debounce 4s
+  async function handleDisconnectAfterDebounce(roomId, userId, username, game, isPlaying, key){
+    try{
+      const _username = username || await getUsernameById(userId) || 'Người chơi';
+      const _game = game || activeGames.get(roomId);
+      const _isPlaying = (typeof isPlaying !== 'undefined') ? isPlaying : (_game && _game.roomData && (_game.roomData.status === 'playing' || _game.roomData.status === 'counting'));
+      const _key = key || getReconnectKey(roomId, userId);
       
-      console.log(`[DISCONNECT] ${roomId} - ${userId} (${username}) disconnected, starting grace ${MAX_RECONNECT_ATTEMPTS}x${RECONNECT_GRACE_MS}ms, isPlaying=${!!isPlaying}`);
+      console.log(`[DISCONNECT] ${roomId} - ${userId} (${_username}) disconnected, starting grace ${MAX_RECONNECT_ATTEMPTS}x${RECONNECT_GRACE_MS}ms, isPlaying=${!!isPlaying}`);
       
-      reconnectingPlayers.set(key, {
+      reconnectingPlayers.set(_key, {
         attempt: 1,
         timer: null,
-        username,
+        username: _username,
         roomId,
         userId,
         disconnectedAt: Date.now()
@@ -4322,25 +4387,25 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
       
       io.to(roomId).emit('player-disconnected', {
         userId,
-        username,
+        username: _username,
         roomId,
         attempt: 1,
         maxAttempts: MAX_RECONNECT_ATTEMPTS,
         graceMs: RECONNECT_GRACE_MS,
-        isPlaying: !!isPlaying,
-        message: `📡 ${username} mất kết nối, đang thử lại 1/${MAX_RECONNECT_ATTEMPTS}...`
+        isPlaying: !!_isPlaying,
+        message: `📡 ${_username} mất kết nối, đang thử lại 1/${MAX_RECONNECT_ATTEMPTS}...`
       });
       io.to(roomId).emit('player-reconnecting', {
         userId,
-        username,
+        username: _username,
         roomId,
         attempt: 1,
         maxAttempts: MAX_RECONNECT_ATTEMPTS,
-        message: `📡 ${username} mất kết nối, đang thử lại 1/${MAX_RECONNECT_ATTEMPTS}...`
+        message: `📡 ${_username} mất kết nối, đang thử lại 1/${MAX_RECONNECT_ATTEMPTS}...`
       });
-      io.to(roomId).emit('toast', {message: `📡 ${username} mất kết nối, đang thử lại 1/${MAX_RECONNECT_ATTEMPTS} (${RECONNECT_GRACE_MS/1000}s)...`, type:'warning'});
+      io.to(roomId).emit('toast', {message: `📡 ${_username} mất kết nối, đang thử lại 1/${MAX_RECONNECT_ATTEMPTS} (${RECONNECT_GRACE_MS/1000}s)...`, type:'warning'});
       
-      if(game){
+      if(_game){
         try{
           const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', roomId);
           const realCount = remainingPlayers ? remainingPlayers.filter(p=>!p.is_bot).length : 1;
@@ -4348,26 +4413,26 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
           
           if(isSoloRoom){
             console.log(`[DISCONNECT SOLO PAUSE] ${roomId} - Solo player ${userId} disconnected, pausing game`);
-            game.isPausedForReconnect = true;
-            game.waitingForReconnect = true;
-            if(game.timeout){ clearTimeout(game.timeout); game.timeout = null; }
-            if(game.interval){ clearInterval(game.interval); game.interval = null; }
-            if(game.syncCheckInterval){ clearInterval(game.syncCheckInterval); game.syncCheckInterval = null; }
-            game.waitingForAcks = false;
+            _game.isPausedForReconnect = true;
+            _game.waitingForReconnect = true;
+            if(_game.timeout){ clearTimeout(_game.timeout); _game.timeout = null; }
+            if(_game.interval){ clearInterval(_game.interval); _game.interval = null; }
+            if(_game.syncCheckInterval){ clearInterval(_game.syncCheckInterval); _game.syncCheckInterval = null; }
+            _game.waitingForAcks = false;
             
             io.to(roomId).emit('game-paused-reconnect', {
               roomId,
               userId,
-              username: username || 'Người chơi',
+              username: _username || 'Người chơi',
               isSolo: true,
-              drawnCount: game.drawn ? game.drawn.length : 0,
+              drawnCount: _game.drawn ? _game.drawn.length : 0,
               message: `⏸️ Game tạm dừng vì bạn mất kết nối. Đang chờ kết nối lại ${MAX_RECONNECT_ATTEMPTS}x${RECONNECT_GRACE_MS/1000}s...`,
               reason: 'solo_disconnect_pause'
             });
             io.to(roomId).emit('sync-waiting', {
               roomId,
-              drawIndex: game.currentDrawIndex,
-              number: game.drawn && game.drawn.length>0 ? game.drawn[game.drawn.length-1] : null,
+              drawIndex: _game.currentDrawIndex,
+              number: _game.drawn && _game.drawn.length>0 ? _game.drawn[_game.drawn.length-1] : null,
               got: 0,
               expected: 1,
               need: 0,
@@ -4381,34 +4446,34 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
           } else {
             if(realCount > 1){
               const newExpected = Math.max(1, realCount - 1);
-              if(!game._originalExpectedAcks) game._originalExpectedAcks = game.expectedAcks;
-              console.log(`[DISCONNECT SYNC] ${roomId} - ${userId} disconnected, expectedAcks ${game.expectedAcks} -> ${newExpected} (excluding disconnected)`);
-              game.expectedAcks = newExpected;
+              if(!_game._originalExpectedAcks) _game._originalExpectedAcks = _game.expectedAcks;
+              console.log(`[DISCONNECT SYNC] ${roomId} - ${userId} disconnected, expectedAcks ${_game.expectedAcks} -> ${newExpected} (excluding disconnected)`);
+              _game.expectedAcks = newExpected;
             }
-            if(game.clientAcks && game.clientAcks.has(userId)){
-              game.clientAcks.delete(userId);
+            if(_game.clientAcks && _game.clientAcks.has(userId)){
+              _game.clientAcks.delete(userId);
             }
             io.to(roomId).emit('sync-waiting', {
               roomId,
-              drawIndex: game.currentDrawIndex,
-              number: game.drawn && game.drawn.length>0 ? game.drawn[game.drawn.length-1] : null,
-              got: game.clientAcks ? game.clientAcks.size : 0,
-              expected: game.expectedAcks,
-              need: Math.max(0, game.expectedAcks - (game.clientAcks ? game.clientAcks.size : 0)),
+              drawIndex: _game.currentDrawIndex,
+              number: _game.drawn && _game.drawn.length>0 ? _game.drawn[_game.drawn.length-1] : null,
+              got: _game.clientAcks ? _game.clientAcks.size : 0,
+              expected: _game.expectedAcks,
+              need: Math.max(0, _game.expectedAcks - (_game.clientAcks ? _game.clientAcks.size : 0)),
               reconnecting: true,
               disconnectedUserId: userId
             });
-            if(game.waitingForAcks && game.clientAcks && game.clientAcks.size >= game.expectedAcks){
-              io.to(roomId).emit('sync-complete', {roomId, got: game.clientAcks.size, expected: game.expectedAcks, reason:'player_disconnected_enough'});
+            if(_game.waitingForAcks && _game.clientAcks && _game.clientAcks.size >= _game.expectedAcks){
+              io.to(roomId).emit('sync-complete', {roomId, got: _game.clientAcks.size, expected: _game.expectedAcks, reason:'player_disconnected_enough'});
             }
           }
         }catch(e){ console.log('disconnect sync error', e.message); }
       }
       
-      scheduleReconnectCheck(roomId, userId, username);
+      scheduleReconnectCheck(roomId, userId, _username);
       
     }catch(e){ console.log('disconnect error', e.message); }
-  });
+  }
 
 });
 

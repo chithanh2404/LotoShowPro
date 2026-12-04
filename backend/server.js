@@ -4218,21 +4218,36 @@ socket.join(roomId);
   socket.on('update-bet', handleChangeBetSocket); // alias cho frontend cu
 
   // ==== NEW: CHANGE TICKET - đổi vé khác không cần rời phòng ====
-  socket.on('change-ticket', async ({roomId, userId, ticket, ticketColor, isDemo})=>{
+    // ==== CHANGE TICKET - doi ve khac khong can roi phong (ho tro MULTI-VE) ====
+  // Client gui: {tickets:[{ticket,color}...]} (chon nhieu ve luc dau thi doi ve cung gui nhieu ve)
+  // hoac {ticket, ticketColor} cu (1 ve) de tuong thich client cu.
+  // - Validate TAT CA ve moi, ve nao sai luat -> tu choi toan bo, giu nguyen ve cu.
+  // - Check trung: bat ky ve moi nao trung voi bat ky ve nao cua NGUOI KHAC trong phong
+  //   (so sanh tung ve, khong so sanh nguyen mang) -> tu choi, giu ve cu.
+  // - Luu multi-ve bang packTicketsForDB nhu join-room / tao phong, khong rut ve 1 ve.
+  socket.on('change-ticket', async ({roomId, userId, ticket, ticketColor, tickets, isDemo})=>{
     try{
-      if(!roomId || !userId || !ticket) return socket.emit('error','Thiếu thông tin vé');
-      // VALIDATE VE: ve moi do client gui len luc doi ve phai dung luat, sai luat thi KHONG NHAN, giu nguyen ve cu.
-      if(!isValidLotoTicket(ticket)){
+      if(!roomId || !userId) return socket.emit('error','Thiếu thông tin vé');
+      const newList = extractTicketsFromClient({tickets, ticket, ticketColor});
+      if(!newList || newList.length===0){
         return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vé cũ vẫn được giữ nguyên.');
       }
       const game = activeGames.get(roomId);
       if(game && game.isDrawing){
         return socket.emit('error','Phòng đang quay, không thể đổi vé');
       }
-      // Check trùng vé
+      // Check trung ve voi NGUOI KHAC: tung ve moi vs tung ve cua tung nguoi khac.
       const {data: allPlayers} = await supabase.from('room_players').select('*').eq('room_id', roomId);
-      const isTaken = (allPlayers||[]).some(p=> p.user_id !== userId && JSON.stringify(p.ticket) === JSON.stringify(ticket));
-      if(isTaken){
+      const newKeys = new Set(newList.map(x=> JSON.stringify(x.ticket)));
+      let takenTicket = null;
+      for(const p of (allPlayers||[])){
+        if(p.user_id === userId) continue; // ve minh cu khong tinh la trung
+        for(const t of normalizePlayerTickets(p)){
+          if(newKeys.has(JSON.stringify(t.ticket))){ takenTicket = t.ticket; break; }
+        }
+        if(takenTicket) break;
+      }
+      if(takenTicket){
         return socket.emit('error','Vé đã được người khác chọn, hãy chọn vé khác');
       }
       // FIX: doi ve khong duoc doi che do that/demo de luon che do phong. Client gui isDemo khac mode phong se bi ep ve mode phong.
@@ -4240,8 +4255,9 @@ socket.join(roomId);
       const hostIdForTicket = roomRowForTicket?.host_id || roomHosts.get(roomId);
       const roomIsDemoTicket = getRoomIsDemo(allPlayers, hostIdForTicket);
       const finalIsDemoTicket = roomIsDemoTicket !== null ? roomIsDemoTicket : !!isDemo;
-      // Update DB
-      const {data: updated, error} = await supabase.from('room_players').update({ticket, ticket_color: ticketColor, is_demo: finalIsDemoTicket}).eq('room_id', roomId).eq('user_id', userId).select().single();
+      // Update DB (multi-ve: ticket co the la mang, ticket_color co the la mang mau)
+      const packed = packTicketsForDB(newList);
+      const {data: updated, error} = await supabase.from('room_players').update({ticket: packed.ticket, ticket_color: packed.ticket_color, is_demo: finalIsDemoTicket}).eq('room_id', roomId).eq('user_id', userId).select().single();
       if(error){
         console.log('change-ticket DB error', error.message);
         return socket.emit('error','Không thể đổi vé: '+error.message);
@@ -4259,14 +4275,16 @@ socket.join(roomId);
         }
       }catch(e){}
 
-      console.log(`[TICKET CHANGED] ${roomId} - ${username} (${userId}) changed ticket`);
+      console.log(`[TICKET CHANGED] ${roomId} - ${username} (${userId}) changed ticket (${newList.length} ve)`);
 
       io.to(roomId).emit('ticket-changed', {
         roomId,
         userId,
         username,
-        ticket,
-        ticketColor,
+        tickets: newList,
+        ticket: packed.ticket,
+        ticketColor: packed.ticket_color,
+        ticketColors: newList.map(x=> x.color),
         isDemo: finalIsDemoTicket
       });
 
@@ -4280,7 +4298,7 @@ socket.join(roomId);
     }catch(e){ console.log('change-ticket error', e.message); }
   });
 
-  // ==== KICK PLAYER - CHI CHU PHONG, CHI KHI PHONG DANG CHO ====
+// ==== KICK PLAYER - CHI CHU PHONG, CHI KHI PHONG DANG CHO ====
   socket.on('kick-player', async ({roomId, userId, targetUserId, targetUsername})=>{
     try{
       if(!roomId || !userId || !targetUserId){

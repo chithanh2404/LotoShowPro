@@ -510,6 +510,328 @@ function isValidLotoTicket(ticket){
   return true;
 }
 
+// ===== VE CUNG MAU KHONG TRUNG SO (SAME-COLOR DISJOINT) =====
+// Quy tac:
+// - 1 ve = 3 hang x 9 cot, moi hang 5 so, moi cot 1-3 so, cot c chi chua so trong khoang cua cot do.
+// - Cac ve CUNG MAU trong cung 1 dot sinh (vd: 1 lan goi /api/tickets/generate, hoac 1 phong solo,
+//   hoac ve tu sinh khi vao phong) phai doi mot khong chung nhau BẤT KY con so nao, bat ke so do nam o hang nao.
+//   Vi moi so chi thuoc 1 cot, nen dieu nay tu dong co nghia la tung cot cung khong trung:
+//   VD cot 1-9 co 9 so: 3 ve hong thi chia nhau 1,2,3 / 4,5,6 / 7,8,9 (thu tu random, khong nhat thiet theo thu tu).
+// - Ve KHAC MAU duoc trung so thoai mai.
+// - Gioi han toan hoc: 1 ve = 15 so, ca bo 1-90 chi co 90 so -> toi da 6 ve cung mau moi doi mot khong trung.
+//   Neu xin >6 ve cung mau, backend chia thanh cac dot (block) 6 ve: trong moi block thi khong trung,
+//   block sau dung lai bo 1-90 moi nen co the trung voi block truoc (khong con cach nao khac ma van giu ve hop le).
+// - Ve do CLIENT gui len (nguoi choi tu chon) KHONG bi chan o day: chi ve do SERVER tu sinh moi dam bao luat nay,
+//   de khong lam vo flow chon ve cu. Ve tu sinh khi join/solo thi loai tru so cua ve cung mau da co trong phong.
+const LOTO_COLUMN_RANGES = [[1,9],[10,19],[20,29],[30,39],[40,49],[50,59],[60,69],[70,79],[80,90]];
+function getFullLotoPools(){
+  return LOTO_COLUMN_RANGES.map(([min,max])=>{ const a=[]; for(let v=min;v<=max;v++) a.push(v); return a; });
+}
+function normalizeTicketColor(color){
+  if(color === null || color === undefined) return '#00d2ff';
+  const t = String(color).trim().toLowerCase();
+  return t ? t : '#00d2ff';
+}
+function getTicketNumbers(ticket){
+  const out = new Set();
+  if(!Array.isArray(ticket)) return out;
+  for(let r=0;r<ticket.length;r++){
+    const row = ticket[r];
+    if(!Array.isArray(row)) continue;
+    for(let c=0;c<row.length;c++){
+      const v = row[c];
+      if(typeof v === 'number' && Number.isInteger(v)) out.add(v);
+    }
+  }
+  return out;
+}
+function collectUsedNumbersByColor(playersOrTickets){
+  // Nhan: mang row room_players ({ticket, ticket_color}) HOAC mang {ticket, color}.
+  // Tra: Map<normalizedColor, Set<number>>
+  const map = new Map();
+  const add = (color, ticket)=>{
+    if(!isValidLotoTicket(ticket)) return;
+    const key = normalizeTicketColor(color);
+    if(!map.has(key)) map.set(key, new Set());
+    const set = map.get(key);
+    for(const n of getTicketNumbers(ticket)) set.add(n);
+  };
+  for(const p of (playersOrTickets||[])){
+    if(!p) continue;
+    // Row DB: ticket co the la 1 ve hoac [ve1, ve2...], ticket_color tuong ung
+    const entries = normalizePlayerTickets(p);
+    if(entries && entries.length>0){
+      for(const e of entries) add(e.color, e.ticket);
+    } else if(p.ticket && p.color){
+      add(p.color, p.ticket);
+    }
+  }
+  return map;
+}
+function findSameColorDuplicates(list){
+  // list: [{ticket, color}] -> tra [{number, color, ticketIndexes}] de debug / test. Rong = dat.
+  const byColor = new Map(); // key -> Map<number, [idx]>
+  const out = [];
+  (list||[]).forEach((e, idx)=>{
+    if(!e || !isValidLotoTicket(e.ticket)) return;
+    const key = normalizeTicketColor(e.color);
+    if(!byColor.has(key)) byColor.set(key, new Map());
+    const m = byColor.get(key);
+    for(const n of getTicketNumbers(e.ticket)){
+      if(!m.has(n)) m.set(n, []);
+      m.get(n).push(idx);
+    }
+  });
+  for(const [color, m] of byColor){
+    for(const [number, idxs] of m){
+      if(idxs.length>1) out.push({number, color, ticketIndexes: idxs});
+    }
+  }
+  return out;
+}
+function shuffleCopy(arr){
+  const a = [...arr];
+  for(let i=a.length-1;i>0;i--){
+    const j = crypto.randomInt(i+1);
+    const tmp = a[i]; a[i] = a[j]; a[j] = tmp;
+  }
+  return a;
+}
+function assignRowsForCounts(counts){
+  // counts: [k0..k8], tong 15. Tra placement[9] = mang cac hang duoc chon cho cot do (da sort),
+  // sao cho moi hang dung 5 so. Dung DFS + backtracking, khong gian rat nho (9 cot x 3 hang).
+  const order = [0,1,2,3,4,5,6,7,8].sort((a,b)=> (counts[b]-counts[a]) || (Math.random()-0.5));
+  const rowNeed = [5,5,5];
+  const placement = Array(9).fill(null);
+  const combosFor = (k)=>{
+    if(k===0) return [[]];
+    if(k===1) return shuffleCopy([[0],[1],[2]]);
+    if(k===2) return shuffleCopy([[0,1],[0,2],[1,2]]);
+    if(k===3) return [[0,1,2]];
+    return [];
+  };
+  function dfs(pos){
+    if(pos===order.length) return rowNeed[0]===0 && rowNeed[1]===0 && rowNeed[2]===0;
+    const c = order[pos];
+    const k = counts[c];
+    for(const combo of combosFor(k)){
+      let ok = true;
+      for(const r of combo) if(rowNeed[r]<=0){ ok=false; break; }
+      if(!ok) continue;
+      for(const r of combo) rowNeed[r]--;
+      placement[c] = [...combo].sort((a,b)=>a-b);
+      if(dfs(pos+1)) return true;
+      for(const r of combo) rowNeed[r]++;
+      placement[c] = null;
+    }
+    return false;
+  }
+  if(!dfs(0)) return null;
+  return placement;
+}
+function buildTicketFromColumnNumbers(colNumbers, placement){
+  const ticket = Array(3).fill(0).map(()=> Array(9).fill(null));
+  for(let c=0;c<9;c++){
+    const nums = [...(colNumbers[c]||[])].sort((a,b)=>a-b);
+    const rows = [...(placement[c]||[])].sort((a,b)=>a-b);
+    for(let i=0;i<nums.length;i++) ticket[rows[i]][c] = nums[i];
+  }
+  return ticket;
+}
+function generateTicketFromPools(pools){
+  // pools: [ [so kha dung cot 0], ..., [cot 8] ]. Tra 1 ve hop le dung SO trong pools, hoac null neu pools khong du.
+  // Dung cho: ve don tu sinh + ve don loai tru so cung mau da co.
+  for(let attempt=0; attempt<100; attempt++){
+    if(!pools || pools.length!==9) return null;
+    let feasible = true;
+    for(let c=0;c<9;c++) if(!pools[c] || pools[c].length<1){ feasible=false; break; }
+    if(!feasible) return null;
+    const capacities = pools.map(pl=> Math.min(3, pl.length)-1); // so "extra" toi da them vao cot do (tren 1 co ban)
+    const totalCap = capacities.reduce((a,b)=>a+b,0);
+    if(totalCap < 6) return null; // khong du de dat 15 so (9 co ban + 6 extra)
+    const counts = Array(9).fill(1);
+    let extras = 6;
+    const colOrder = shuffleCopy([0,1,2,3,4,5,6,7,8]);
+    // Phan 6 extra vong tron cho deu, tranh don het vao 1-2 cot roi kẹt placement
+    while(extras>0){
+      let progressed = false;
+      for(const c of colOrder){
+        if(extras<=0) break;
+        if(capacities[c]>0){ counts[c]++; capacities[c]--; extras--; progressed=true; }
+      }
+      if(!progressed) break;
+    }
+    if(extras>0) continue;
+    // Chon so: xao pool moi cot, lay counts[c] so dau
+    const colNumbers = [];
+    for(let c=0;c<9;c++){
+      const shuffled = shuffleCopy(pools[c]);
+      colNumbers.push(shuffled.slice(0, counts[c]));
+    }
+    const placement = assignRowsForCounts(counts);
+    if(!placement) continue;
+    const ticket = buildTicketFromColumnNumbers(colNumbers, placement);
+    if(isValidLotoTicket(ticket)) return ticket;
+  }
+  return null;
+}
+function solveSameColorCounts(count, targets){
+  // Giai ma tran counts[count][9]: moi hang (ve) tong 15, moi cot tong = targets[c], moi o 1-3.
+  // Bat dau tu 1 o moi o (tong hang 9, tong cot count), can them 6/ve, targets[c]-count /cot.
+  for(let attempt=0; attempt<500; attempt++){
+    const counts = Array(count).fill(0).map(()=> Array(9).fill(1));
+    const rowNeed = Array(count).fill(6);
+    const tokens = [];
+    for(let c=0;c<9;c++) for(let k=0;k<targets[c]-count;k++) tokens.push(c);
+    const shuffledTokens = shuffleCopy(tokens);
+    let ok = true;
+    for(const c of shuffledTokens){
+      const candidates = shuffleCopy([0,1,2,3,4,5,6,7,8,9,10,11].slice(0,count)).filter(t=> rowNeed[t]>0 && counts[t][c]<3);
+      if(candidates.length===0){ ok=false; break; }
+      const t = candidates[0];
+      counts[t][c]++; rowNeed[t]--;
+    }
+    if(!ok) continue;
+    if(rowNeed.some(n=>n!==0)) continue;
+    return counts;
+  }
+  return null;
+}
+function generateSameColorTicketSet(count){
+  // Sinh `count` ve CUNG MAU, doi mot khong trung so. count<=6: 1 block. count>6: chia block 6 + phan du.
+  if(!count || count<=0) return [];
+  if(count>6){
+    const out = [];
+    let rest = count;
+    while(rest>0){ const take = Math.min(6, rest); out.push(...generateSameColorTicketSet(take)); rest-=take; }
+    return out;
+  }
+  if(count===1){
+    const one = generateTicketFromPools(getFullLotoPools());
+    return [one || generateLotoTicket()];
+  }
+  // targets: tong so moi cot phai dung trong ca nhom = 15*count.
+  // count==6: bat buoc dung het bo 1-90 -> targets = kich thuoc pool tung cot.
+  // count<6: chia deu 15*count cho 9 cot (chenh nhau toi da 1), luon <= pool nho nhat.
+  let targets;
+  if(count===6){
+    targets = getFullLotoPools().map(pl=> pl.length);
+  } else {
+    const total = 15*count;
+    const base = Math.floor(total/9);
+    const rem = total - base*9;
+    targets = Array(9).fill(0).map((_,c)=> base + (c<rem ? 1 : 0));
+  }
+  for(let attempt=0; attempt<50; attempt++){
+    const counts = solveSameColorCounts(count, targets);
+    if(!counts) continue;
+    // Lay so: moi cot xao pool, lay targets[c] so, chia cho cac ve theo counts
+    const perTicketColNumbers = Array(count).fill(0).map(()=> Array(9).fill(null));
+    const pools = getFullLotoPools();
+    for(let c=0;c<9;c++){
+      const picked = shuffleCopy(pools[c]).slice(0, targets[c]);
+      const shuffledPicked = shuffleCopy(picked);
+      let ptr = 0;
+      for(let t=0;t<count;t++){
+        const k = counts[t][c];
+        perTicketColNumbers[t][c] = shuffledPicked.slice(ptr, ptr+k);
+        ptr += k;
+      }
+      if(ptr !== targets[c]) break;
+    }
+    const tickets = [];
+    let allOk = true;
+    for(let t=0;t<count;t++){
+      const colNumbers = perTicketColNumbers[t];
+      const placement = assignRowsForCounts(counts[t]);
+      if(!placement){ allOk=false; break; }
+      const ticket = buildTicketFromColumnNumbers(colNumbers, placement);
+      if(!isValidLotoTicket(ticket)){ allOk=false; break; }
+      tickets.push(ticket);
+    }
+    if(!allOk) continue;
+    // Kiem tra chan doi mot khong trung (phong thu, dung ra da dam bao do chia so)
+    const seen = new Set();
+    let dup = false;
+    for(const tk of tickets){
+      for(const n of getTicketNumbers(tk)){ if(seen.has(n)){ dup=true; break; } seen.add(n); }
+      if(dup) break;
+    }
+    if(!dup) return tickets;
+  }
+  // Fallback hiem: sinh tuan tu, ve sau loai tru ve truoc
+  const out = [];
+  const used = new Set();
+  for(let i=0;i<count;i++){
+    const tk = generateLotoTicketExcluding(used);
+    out.push(tk);
+    for(const n of getTicketNumbers(tk)) used.add(n);
+  }
+  return out;
+}
+function generateLotoTicketExcluding(used){
+  // Sinh 1 ve tranh toan bo so trong `used` (Set / Array / null).
+  // Neu pool con lai khong du lam ve hop le (vd cung mau da dung gan het 90 so) -> fallback:
+  // sinh 200 ve thu, chon ve trung voi `used` it nhat (trung toi thieu, khong bao gio crash).
+  const usedSet = new Set();
+  if(used){
+    if(used instanceof Set){ for(const n of used) usedSet.add(n); }
+    else if(Array.isArray(used)){ for(const n of used) usedSet.add(n); }
+  }
+  if(usedSet.size===0) return generateLotoTicket();
+  const pools = getFullLotoPools().map((pl)=> pl.filter(v=> !usedSet.has(v)));
+  const ticket = generateTicketFromPools(pools);
+  if(ticket) return ticket;
+  let best = null;
+  let bestOverlap = Infinity;
+  for(let i=0;i<200;i++){
+    const cand = generateLotoTicket();
+    let overlap = 0;
+    for(const n of getTicketNumbers(cand)) if(usedSet.has(n)) overlap++;
+    if(overlap < bestOverlap){ bestOverlap = overlap; best = cand; if(overlap===0) break; }
+  }
+  return best || generateLotoTicket();
+}
+function generateTicketsForColors(colorsArray, excludedByColor){
+  // colorsArray: [mau1, mau2, ...] theo thu tu muon tra. Tra [{ticket, color}] cung thu tu.
+  // Moi nhom cung mau: doi mot khong trung so (qua generateSameColorTicketSet / generateLotoTicketExcluding).
+  // excludedByColor (tuy chon): Map<normalizedColor, Set> - so cung mau da co san (vd trong phong),
+  // ve moi cung phai tranh cac so nay (best-effort).
+  const out = Array((colorsArray||[]).length).fill(null);
+  const groups = new Map(); // normalizedColor -> [index]
+  (colorsArray||[]).forEach((col, idx)=>{
+    const key = normalizeTicketColor(col);
+    if(!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(idx);
+  });
+  for(const [key, idxs] of groups){
+    const excluded = (excludedByColor && excludedByColor.get(key)) ? excludedByColor.get(key) : null;
+    const hasExcluded = excluded && excluded.size>0;
+    if(!hasExcluded){
+      // Chia block 6 de giu luat khi nhom >6 ve
+      let pos = 0;
+      while(pos < idxs.length){
+        const take = Math.min(6, idxs.length - pos);
+        const tickets = generateSameColorTicketSet(take);
+        for(let k=0;k<take;k++){
+          const idx = idxs[pos+k];
+          out[idx] = {ticket: tickets[k], color: colorsArray[idx]};
+        }
+        pos += take;
+      }
+    } else {
+      // Co so loai tru san: sinh tuan tu, ve sau tranh ca excluded + ve truoc cung mau
+      const used = new Set(excluded);
+      for(const idx of idxs){
+        const tk = generateLotoTicketExcluding(used);
+        out[idx] = {ticket: tk, color: colorsArray[idx]};
+        for(const n of getTicketNumbers(tk)) used.add(n);
+      }
+    }
+  }
+  return out;
+}
+
 // ===== MULTI-VE: 1 nguoi duoc chon nhieu ve, moi ve = 1 phan cuoc =====
 // Luu tru: KHONG them cot DB moi. Ve luu trong cot `ticket` cu:
 // - 1 ve: ticket = ve 3x9 nhu cu, ticket_color = string
@@ -1485,14 +1807,38 @@ app.post('/api/deposit/manual-confirm', async (req, res) => {
 
 
 
-app.get('/api/tickets/generate', (req,res)=>{
-  const count = parseInt(req.query.count||'6');
-  const colors = ['#00d2ff','#FFD700','#ff007f','#39ff14','#ff6b35','#9c27b0','#00bcd4','#e91e63'];
-  const tickets = Array(count).fill(0).map((_,i)=> ({
-    ticket: generateLotoTicket(),
-    color: colors[i % colors.length],
-    colorIndex: i % colors.length
-  }));
+app.get('/api/tickets/generate', async (req,res)=>{
+  // VE LOTO THAT: moi MAU = 6 tam ve, moi ve 15 so, 6 ve cua 1 mau gop lai dung het 1-90, doi mot khong trung so.
+  // Mau KHAC NHAU thi trung so thoai mai (moi mau co bo 1-90 rieng).
+  // Vi vay endpoint nay sinh theo BLOCK: 6 ve dau tien cung 1 mau, 6 ve tiep theo mau khac, ... (khong rai mau xen ke).
+  // ?count=12 -> 2 mau x 6 ve. ?count=6 -> 1 mau x 6 ve (du bo 1-90). ?color=#ff007f&count=6 -> 6 ve hong du bo.
+  // ?count=10 -> mau 1 du 6 ve + mau 2 lay 4 ve dau cua bo 6 (4 ve nay van khong trung nhau).
+  // ?count>6 + ?color=1 mau -> chia block 6: block 2 la bo 1-90 moi (co the trung block 1, khong con cach nao khac).
+  // ?roomId=... (tuy chon): ve moi con tranh so cua ve CUNG MAU da co trong phong do (best-effort).
+  const count = Math.max(1, Math.min(100, parseInt(req.query.count||'6')||6));
+  const defaultColors = ['#00d2ff','#FFD700','#ff007f','#39ff14','#ff6b35','#9c27b0','#00bcd4','#e91e63'];
+  let colorsCycle;
+  if(req.query.color) colorsCycle = [String(req.query.color)];
+  else if(req.query.colors) colorsCycle = String(req.query.colors).split(',').map(x=>x.trim()).filter(Boolean);
+  else colorsCycle = defaultColors;
+  if(colorsCycle.length===0) colorsCycle = defaultColors;
+  // Blocked: 6 ve / mau
+  const colorsArray = [];
+  const colorIndexArray = [];
+  for(let i=0;i<count;i++){
+    const ci = Math.floor(i/6) % colorsCycle.length;
+    colorsArray.push(colorsCycle[ci]);
+    colorIndexArray.push(ci);
+  }
+  let excludedByColor = null;
+  if(req.query.roomId){
+    try{
+      const {data: _roomPlayers} = await supabase.from('room_players').select('ticket, ticket_color').eq('room_id', String(req.query.roomId));
+      if(_roomPlayers && _roomPlayers.length>0) excludedByColor = collectUsedNumbersByColor(_roomPlayers);
+    }catch(e){}
+  }
+  const generated = generateTicketsForColors(colorsArray, excludedByColor);
+  const tickets = generated.map((g,i)=> ({ticket: g.ticket, color: g.color, colorIndex: colorIndexArray[i]}));
   res.json({tickets});
 });
 
@@ -2384,7 +2730,22 @@ socket.join(roomId);
       if(_joinList && _joinList.length===0){
         return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vui lòng chọn vé khác.');
       }
-      const _joinPacked = packTicketsForDB((_joinList && _joinList.length>0) ? _joinList : [{ticket: generateLotoTicket(), color: ticketColor || '#00d2ff'}]);
+      // VE TU SINH KHI JOIN: neu client khong gui ve, sinh 1 ve tranh toan bo so cua ve CUNG MAU da co trong phong.
+      // (Mau khac thi khong can tranh.) Ve client gui len thi giu nguyen, khong tu doi.
+      let _joinListFinal = (_joinList && _joinList.length>0) ? _joinList : null;
+      if(!_joinListFinal){
+        let _usedJoin = new Set();
+        try{
+          const {data: _existingJoin} = await supabase.from('room_players').select('ticket, ticket_color').eq('room_id', roomId);
+          if(_existingJoin && _existingJoin.length>0){
+            const _mapJoin = collectUsedNumbersByColor(_existingJoin);
+            const _keyJoin = normalizeTicketColor(ticketColor || '#00d2ff');
+            if(_mapJoin.has(_keyJoin)) _usedJoin = _mapJoin.get(_keyJoin);
+          }
+        }catch(e){}
+        _joinListFinal = [{ticket: generateLotoTicketExcluding(_usedJoin), color: ticketColor || '#00d2ff'}];
+      }
+      const _joinPacked = packTicketsForDB(_joinListFinal);
       const finalTicket = _joinPacked.ticket;
       const username = await getUsernameById(userId);
       const color = _joinPacked.ticket_color;
@@ -2782,8 +3143,18 @@ socket.join(roomId);
     const _soloPacked = packTicketsForDB((_soloListTmp && _soloListTmp.length>0) ? _soloListTmp : [{ticket: generateLotoTicket(), color}]);
     await supabase.from('room_players').insert({room_id:roomId, user_id:userId, username: username, ticket: _soloPacked.ticket, ticket_color: _soloPacked.ticket_color, is_bot:false, is_demo});
     const botColors = ['#ff6b35','#9c27b0','#00bcd4','#e91e63','#4caf50','#ff9800'];
+    // BOT SOLO: moi bot 1 mau khac nhau (cycle 6 mau). Neu mau bot trung mau nguoi choi (nguoi chon #ff6b35
+    // trung Bot 1) hoac 2 bot trung mau nhau khi botCount>6, ve bot phai tranh so cua ve CUNG MAU da co.
+    // Mau khac nhau thi trung so thoai mai, khong can tranh.
+    const _usedByColorSolo = collectUsedNumbersByColor([{ticket: _soloPacked.ticket, ticket_color: _soloPacked.ticket_color}]);
     for(let i=0;i<botCount;i++){
-      await supabase.from('room_players').insert({room_id:roomId, is_bot:true, bot_name:`Bot ${i+1}`, ticket: generateLotoTicket(), ticket_color: botColors[i % botColors.length], is_demo:false});
+      const _botColor = botColors[i % botColors.length];
+      const _keyBot = normalizeTicketColor(_botColor);
+      const _usedBot = _usedByColorSolo.has(_keyBot) ? _usedByColorSolo.get(_keyBot) : new Set();
+      const _botTicket = generateLotoTicketExcluding(_usedBot);
+      if(!_usedByColorSolo.has(_keyBot)) _usedByColorSolo.set(_keyBot, new Set());
+      for(const _n of getTicketNumbers(_botTicket)) _usedByColorSolo.get(_keyBot).add(_n);
+      await supabase.from('room_players').insert({room_id:roomId, is_bot:true, bot_name:`Bot ${i+1}`, ticket: _botTicket, ticket_color: _botColor, is_demo:false});
     }
         // FIX GHOST ROOM: roi kenh phong cu truoc khi vao phong solo.
     try{ if(socket.data.roomId && socket.data.roomId !== roomId) socket.leave(socket.data.roomId); }catch(e){}

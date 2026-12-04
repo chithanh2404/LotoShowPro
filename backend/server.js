@@ -2318,6 +2318,12 @@ socket.join(roomId);
     socket.data.userId = userId;
     socket.data.roomId = roomId;
 socket.join(roomId);
+    // FIX PRIVATE CHAT: modular-join truoc day khong dang ky connectedUserSockets (khac join-room / create-solo)
+    // nen chu phong / nguoi choi Caro gui private-message bi roi vao fallback, de mat tin. Dang ky giong join-room.
+    if(!connectedUserSockets.has(userId)){
+      connectedUserSockets.set(userId, new Set());
+    }
+    connectedUserSockets.get(userId).add(socket.id);
     if(!global.modularRooms.has(roomId)){
       global.modularRooms.set(roomId, {gameId, players:[], pot:0, bets:{}, board: gameId==='caro'?Array(15).fill(0).map(()=>Array(15).fill('')):null, currentTurn:null});
     }
@@ -3626,6 +3632,36 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
       if(!fromUserId || !toUserId || !text) return;
       const cleanText = text.toString().trim().slice(0,300);
       if(!cleanText) return;
+      // FIX HOST PRIVATE CHAT - NGUYEN NHAN GOC:
+      // Chu phong tao phong bang POST /api/rooms (HTTP, khong co socket) nen chi co row trong room_players,
+      // chua he socket.join(roomId) / connectedUserSockets neu frontend khong goi lai join-room cho chu phong
+      // (frontend tuong chu phong "da o trong phong roi"). Nguoi choi thuong bat buoc phai join-room nen duoc dang ky.
+      // He qua: socket.data.roomId cua chu phong bi stale / undefined -> effectiveRoomId = 'unknown',
+      // va khi nguoi kia reply thi server khong tim thay chu phong trong connectedUserSockets + khong co trong kenh room
+      // nen tin bi roi. Fix: tu dong dang ky + join lai ngay khi chu phong gui tin, khong can doi frontend sua.
+      let _fromUserId = fromUserId;
+      let _toUserId = toUserId;
+      // Neu frontend gui toUserId la room_players.id (so nguyen, id cua row) thay vi user_id (UUID) thi resolve ve user_id
+      // Truong hop nay hay gap o danh sach nguoi choi cua chu phong vi chu phong lay players tu room_players.
+      try{
+        const _isRowId = (v)=> v != null && String(v).trim() !== '' && /^[0-9]+$/.test(String(v).trim()) && !String(v).includes('-');
+        if(_isRowId(_toUserId) && !connectedUserSockets.has(_toUserId)){
+          const {data: _row} = await supabase.from('room_players').select('user_id, room_id').eq('id', Number(_toUserId)).maybeSingle();
+          if(_row && _row.user_id){ _toUserId = _row.user_id; if(!toUsername) toUsername = null; }
+        }
+        if(_isRowId(_fromUserId) && !connectedUserSockets.has(_fromUserId)){
+          const {data: _row2} = await supabase.from('room_players').select('user_id').eq('id', Number(_fromUserId)).maybeSingle();
+          if(_row2 && _row2.user_id) _fromUserId = _row2.user_id;
+        }
+      }catch(e){}
+      fromUserId = _fromUserId;
+      toUserId = _toUserId;
+      // Tu dong dang ky socket cua nguoi GUI (dac biet la chu phong chua tung join-room) + cho socket join lai phong
+      try{
+        if(!connectedUserSockets.has(fromUserId)) connectedUserSockets.set(fromUserId, new Set());
+        connectedUserSockets.get(fromUserId).add(socket.id);
+        socket.data.userId = fromUserId;
+      }catch(e){}
       let senderName = fromUsername;
       if(!senderName && fromUserId){
         senderName = await getUsernameById(fromUserId);
@@ -3634,7 +3670,29 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
       if(!receiverName && toUserId){
         receiverName = await getUsernameById(toUserId);
       }
-      const effectiveRoomId = roomId || socket.data.roomId || 'unknown';
+      // Resolve effectiveRoomId: uu tien roomId gui len, neu khong co / unknown thi lay tu socket cua nguoi nhan hoac DB
+      let effectiveRoomId = roomId || socket.data.roomId || null;
+      if(!effectiveRoomId || effectiveRoomId === 'unknown'){
+        try{
+          const _tSocks = connectedUserSockets.get(toUserId);
+          if(_tSocks && _tSocks.size>0){
+            for(const _sid of _tSocks){ const _s = io.sockets.sockets.get(_sid); if(_s && _s.data && _s.data.roomId){ effectiveRoomId = _s.data.roomId; break; } }
+          }
+        }catch(e){}
+      }
+      if(!effectiveRoomId || effectiveRoomId === 'unknown'){
+        try{
+          const {data: _rp} = await supabase.from('room_players').select('room_id').eq('user_id', toUserId).maybeSingle();
+          if(_rp && _rp.room_id) effectiveRoomId = _rp.room_id;
+          else {
+            const {data: _rp2} = await supabase.from('room_players').select('room_id').eq('user_id', fromUserId).maybeSingle();
+            if(_rp2 && _rp2.room_id) effectiveRoomId = _rp2.room_id;
+          }
+        }catch(e){}
+      }
+      if(!effectiveRoomId) effectiveRoomId = 'unknown';
+      // Cho socket cua nguoi gui join lai phong de lan sau khong bi stale nua
+      try{ if(effectiveRoomId && effectiveRoomId !== 'unknown'){ socket.join(effectiveRoomId); socket.data.roomId = effectiveRoomId; } }catch(e){}
       const msgData = {
         roomId: effectiveRoomId,
         fromUserId,
@@ -3696,6 +3754,13 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
   socket.on('private-message-read', async ({roomId, readerId, readerUsername, senderId, messageIds})=>{
     try{
       if(!readerId || !senderId) return;
+      // FIX giong private-message: tu dong dang ky socket cua nguoi doc (chu phong) neu chua co
+      try{
+        if(!connectedUserSockets.has(readerId)) connectedUserSockets.set(readerId, new Set());
+        connectedUserSockets.get(readerId).add(socket.id);
+        socket.data.userId = readerId;
+        if(roomId){ socket.join(roomId); socket.data.roomId = roomId; }
+      }catch(e){}
       const effectiveRoomId = roomId || socket.data.roomId || 'unknown';
       let readerName = readerUsername;
       if(!readerName && readerId){
@@ -3758,6 +3823,13 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
   socket.on('send-friend-request', async ({roomId, fromUserId, fromUsername, toUserId, toUsername})=>{
     try{
       if(!fromUserId || !toUserId) return;
+      // FIX giong private-message: chu phong chua join-room thi van dang ky duoc
+      try{
+        if(!connectedUserSockets.has(fromUserId)) connectedUserSockets.set(fromUserId, new Set());
+        connectedUserSockets.get(fromUserId).add(socket.id);
+        socket.data.userId = fromUserId;
+        if(roomId){ socket.join(roomId); socket.data.roomId = roomId; }
+      }catch(e){}
       if(fromUserId === toUserId) return socket.emit('error','Không thể kết bạn với chính mình');
       
       const key = toUserId + '_' + fromUserId;
@@ -3903,6 +3975,20 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
       
       console.log(`[FRIEND-RESP] ${requestId} -> ${action}`);
     }catch(e){ console.log('friend-response error', e.message); }
+  });
+
+  // REGISTER-SOCKET: cho phep chu phong (tao phong bang HTTP) dang ky socket ma khong can join-room lai.
+  // Frontend co the goi 1 lan khi vao phong: socket.emit('register-socket', {userId, roomId})
+  // Neu khong goi, private-message van tu dong dang ky o tren.
+  socket.on('register-socket', async ({userId, roomId})=>{
+    try{
+      if(!userId) return;
+      if(!connectedUserSockets.has(userId)) connectedUserSockets.set(userId, new Set());
+      connectedUserSockets.get(userId).add(socket.id);
+      socket.data.userId = userId;
+      if(roomId){ socket.join(roomId); socket.data.roomId = roomId; }
+      socket.emit('register-socket-ok', {userId, roomId: roomId || socket.data.roomId});
+    }catch(e){ console.log('register-socket error', e.message); }
   });
 
   socket.on('leave-room', async ({roomId, userId, username, keepSeat})=>{

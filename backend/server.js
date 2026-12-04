@@ -1949,6 +1949,7 @@ async function transferHostIfNeeded(roomId, leavingUserId, reason){
 async function settleLastManStanding(roomId, game, remainingPlayers){
   try{
     if(!game || !roomId) return false;
+    if(String(roomId).startsWith('SOLO-')) return false; // Solo: 1 nguoi that + bot, khong ap dung last-man
     if(activeGames.get(roomId) !== game){ console.log(`[LAST-MAN SKIP] ${roomId} - game khong con trong activeGames (da ket thuc / da settle)`); return false; }
     if(!game.isDrawing){ console.log(`[LAST-MAN SKIP] ${roomId} - isDrawing=false (da co nguoi bingo, dang cho win-pending)`); return false; }
     if(!game.roomData || game.roomData.status === 'finished'){ console.log(`[LAST-MAN SKIP] ${roomId} - roomData.status=${game.roomData?.status}`); return false; }
@@ -2023,9 +2024,10 @@ async function settleLastManStanding(roomId, game, remainingPlayers){
                 await supabase.from('transactions').insert([{user_id: winner.user_id, type:'win', amount: winAmount, room_id:roomId}]);
               }
             }
-            await supabase.from('transactions').insert([{user_id: winner.user_id, type:'win', amount: winAmount, room_id:roomId}]);
+            // WIN-LIMIT AM THAM: nguoi thang last-man cung tinh 1 van thang (nhu bingo)
+            try{ applyBingoWinToLimit(roomId, [winner.user_id], (game.originalPlayers||[]).filter(x=>!x.is_bot).map(x=>x.user_id)); }catch(e){}
             await supabase.from('rooms').update({status:'finished', winner_id: winner.user_id}).eq('id',roomId);
-            io.to(roomId).emit('game-won', {winner: winner, winAmount, fee, totalPot, reason:'last_man_standing', leftCount: originalCount -1, forfeitedAmount: game.forfeitedAmount || 0});
+            io.to(roomId).emit('game-won', {winner: winner, winners: [winner], winAmount, share: winAmount, sharePerTicket: winAmount, fee, totalPot, totalTickets: originalCount, winningTicketCount: _winnerTicketsLast, reason:'last_man_standing', leftCount: originalCount -1, forfeitedAmount: game.forfeitedAmount || 0});
             io.to(roomId).emit('toast', {message: `Người chơi cuối cùng ${winner.username || 'Bạn'} thắng ${winAmount.toLocaleString()} xu vì mọi người đã rời phòng!`, type:'success'});
             // DELAY: truoc day truong hop nay KHONG gui can-restart nen client ket _canRestart=false.
             // Gui sau 10.5s nhu cac truong hop thang khac.
@@ -2035,6 +2037,42 @@ async function settleLastManStanding(roomId, game, remainingPlayers){
             }, WINNER_ANNOUNCE_MS);
     return true;
   }catch(e){ console.log('settleLastManStanding error', e.message); return false; }
+}
+// ===== LAST-MAN KHI DANG DEM NGUOC (counting): game chua tao trong activeGames =====
+// Luu y: luc nay chua ai bi tru tien luc start, nen pot chi = tien forfeit cua nguoi vua roi tu y.
+// Nguoi roi tu y da bi tru _leaveTotal o leave-room, nguoi o lai nhan _leaveTotal - phi.
+async function settleCountingLastManStanding(roomId, winnerRow, forfeitedTotal, betAmount, feePercent){
+  try{
+    if(!roomId || !winnerRow || !betAmount || !(forfeitedTotal>0)) return false;
+    if(String(roomId).startsWith('SOLO-')) return false;
+    const {data: roomRow} = await supabase.from('rooms').select('*').eq('id', roomId).single().catch(()=>({data:null}));
+    if(!roomRow || roomRow.status!=='counting') return false;
+    const fee = Math.floor(forfeitedTotal * (feePercent||0) / 100);
+    const winAmount = Math.max(0, forfeitedTotal - fee);
+    const winner = winnerRow;
+    const winnerProf = await getProfileById(winner.user_id);
+    if(winnerProf){
+      if(winner.is_demo){
+        await supabase.from('profiles').update({demo_balance: (winnerProf.demo_balance||0)+winAmount}).eq('id', winner.user_id);
+        await supabase.from('transactions').insert([{user_id: winner.user_id, type:'win_demo', amount: winAmount, room_id: roomId, description: 'Thắng demo last man (counting) - người rời phòng bị xử thua'}]);
+      } else {
+        const _winnerTickets = getTicketCountForPlayer(winner);
+        await supabase.from('profiles').update({balance: (winnerProf.balance||0)+winAmount, total_wagered: (winnerProf.total_wagered||0)+betAmount*_winnerTickets}).eq('id', winner.user_id);
+        await supabase.from('transactions').insert([{user_id: winner.user_id, type:'win', amount: winAmount, room_id: roomId, description: 'Thắng last man (counting) - người rời phòng bị xử thua'}]);
+      }
+    }
+    try{ applyBingoWinToLimit(roomId, [winner.user_id], [winner.user_id]); }catch(e){}
+    await supabase.from('rooms').update({status:'finished', winner_id: winner.user_id}).eq('id', roomId);
+    const _winnerTickets2 = getTicketCountForPlayer(winner);
+    const _leaverTicketsCounting = betAmount>0 ? Math.round(forfeitedTotal / betAmount) : 1;
+    io.to(roomId).emit('game-won', {winner: winner, winners: [winner], winAmount, share: winAmount, sharePerTicket: winAmount, fee, totalPot: forfeitedTotal, totalTickets: _winnerTickets2 + _leaverTicketsCounting, winningTicketCount: _winnerTickets2, reason:'last_man_standing', leftCount: 1, forfeitedAmount: forfeitedTotal});
+    io.to(roomId).emit('toast', {message: `Người chơi cuối cùng ${winner.username || 'Bạn'} thắng ${winAmount.toLocaleString()} xu vì mọi người đã rời phòng!`, type:'success'});
+    setTimeout(()=>{
+      io.to(roomId).emit('game-finished-can-restart', {roomId: roomId, canRestart: true, message: 'Ván kết thúc, có thể bắt đầu lại'});
+      io.to(roomId).emit('room-status', {status:'waiting'});
+    }, WINNER_ANNOUNCE_MS);
+    return true;
+  }catch(e){ console.log('settleCountingLastManStanding error', e.message); return false; }
 }
 // Doi cuoc: chi chu phong, chi khi waiting. Dung chung cho socket + REST.
 async function changeRoomBet(roomId, userId, newBet){
@@ -2145,39 +2183,16 @@ async function finalizeForfeitAndKick(roomId, userId, username){
     const betAmount = game ? game.roomData?.bet_amount : (roomNow ? roomNow.bet_amount : null);
     const _forfeitPlayerRow = game && game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===userId) : null;
     const _forfeitTicketCount = _forfeitPlayerRow ? getTicketCountForPlayer(_forfeitPlayerRow) : 1;
-    const _forfeitTotal = (betAmount||0) * _forfeitTicketCount;
-    console.log(`[RECONNECT FINAL] ${roomId} - ${userId} failed ${MAX_RECONNECT_ATTEMPTS} attempts, final forfeit`);
+    // ROT MANG = KHONG XU THUA: chi roi phong tu y bang nut Roi phong (leave-room intentional) moi bi tru tien.
+    // Nguoi mat mang qua het grace chi bi xoa khoi phong, KHONG tru balance / demo, KHONG ghi transaction forfeit,
+    // KHONG dua vao forfeitedPlayers (de pot van sau khong tinh tien cua ho), KHONG kich hoat last-man cho nguoi con lai.
+    const _forfeitTotal = 0;
+    console.log(`[RECONNECT FINAL] ${roomId} - ${userId} failed ${MAX_RECONNECT_ATTEMPTS} attempts, removed WITHOUT penalty (rot mang, khong xu thua)`);
     reconnectingPlayers.delete(getReconnectKey(roomId, userId));
-
-    if(game && betAmount){
-      if(!game.forfeitedPlayers) game.forfeitedPlayers = [];
-      if(!game.forfeitedAmount) game.forfeitedAmount = 0;
-      const already = game.forfeitedPlayers.some(p=>p.user_id===userId);
-      if(!already){
-        try{
-          const prof = await getProfileById(userId);
-          if(prof){
-            const playerInGame = game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===userId) : null;
-            const isDemo = playerInGame ? playerInGame.is_demo : false;
-            if(isDemo){
-              await supabase.from('profiles').update({demo_balance: Math.max(0,(prof.demo_balance||0)-_forfeitTotal)}).eq('id', userId);
-            } else {
-              if((prof.balance||0) >= _forfeitTotal){
-                await supabase.from('profiles').update({balance: prof.balance - _forfeitTotal, total_wagered: (prof.total_wagered||0)+_forfeitTotal}).eq('id', userId);
-              }
-            }
-            await supabase.from('transactions').insert([{user_id: userId, type:'forfeit', amount: -_forfeitTotal, room_id: roomId, description: `Mất kết nối quá ${MAX_RECONNECT_ATTEMPTS} lần - mất cược ${_forfeitTicketCount} vé × ${betAmount}`}]);
-            game.forfeitedPlayers.push({user_id: userId, username, bet: betAmount, betTotal: _forfeitTotal, ticketCount: _forfeitTicketCount, is_demo: isDemo});
-            game.forfeitedAmount += _forfeitTotal;
-            io.to(roomId).emit('player-forfeited', {userId, username: username || 'Người chơi', forfeitedAmount: betAmount, totalForfeited: game.forfeitedAmount, isDemo: isDemo, reason:'reconnect_failed'});
-          }
-        }catch(e){ console.log('final forfeit error', e.message); }
-      }
-    }
 
     try{ onWinLimitPlayerLeft(roomId, userId); }catch(e){}
     await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', userId);
-    io.to(roomId).emit('player-left', {userId, username: username || 'Người chơi', roomId, wasPlaying: !!(game && game.roomData && (game.roomData.status==='playing'||game.roomData.status==='counting')), forfeited: _forfeitTotal||0, betPerTicket: betAmount||0, ticketCount: _forfeitTicketCount||1, reason:'reconnect_failed'});
+    io.to(roomId).emit('player-left', {userId, username: username || 'Người chơi', roomId, wasPlaying: !!(game && game.roomData && (game.roomData.status==='playing'||game.roomData.status==='counting')), forfeited: 0, betPerTicket: betAmount||0, ticketCount: _forfeitTicketCount||1, reason:'disconnected_no_penalty', intentional: false});
     const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', roomId);
     io.to(roomId).emit('players-update', attachReady(roomId, remainingPlayers||[], roomHosts.get(roomId)));
       // Host mat mang qua han -> chuyen host cho nguoi con lai (neu host la nguoi bi da)
@@ -2186,6 +2201,8 @@ async function finalizeForfeitAndKick(roomId, userId, username){
     if(game){
       try{
         game.players = remainingPlayers ? [...remainingPlayers] : [];
+        // Rot mang khong tinh tien -> loai khoi originalPlayers de pot van sau chi tinh nguoi con lai + nguoi roi tu y (forfeited)
+        if(game.originalPlayers) game.originalPlayers = game.originalPlayers.filter(pl=>pl.user_id!==userId);
         if(game.clientAcks && game.clientAcks.has(userId)) game.clientAcks.delete(userId);
         const stillReal = remainingPlayers ? remainingPlayers.filter(p=>!p.is_bot).length : 0;
         if(stillReal===0){
@@ -2194,6 +2211,7 @@ async function finalizeForfeitAndKick(roomId, userId, username){
           game.waitingForAcks = false;
           io.to(roomId).emit('sync-complete', {roomId, reason:'no_real_players', got:0, expected:0});
           io.to(roomId).emit('sync-waiting', {roomId, got:0, expected:0, need:0});
+          io.to(roomId).emit('game-ended', {reason:'all_disconnected', message:'Tất cả người chơi đã mất kết nối'});
         } else {
           game.expectedAcks = Math.max(1, stillReal);
           io.to(roomId).emit('sync-waiting', {roomId, drawIndex: game.currentDrawIndex, got: game.clientAcks?game.clientAcks.size:0, expected: game.expectedAcks, need: Math.max(0, game.expectedAcks - (game.clientAcks?game.clientAcks.size:0))});
@@ -2213,8 +2231,8 @@ async function finalizeForfeitAndKick(roomId, userId, username){
       }
     }
 
-    io.to(roomId).emit('player-reconnect-failed', {userId, username: username || 'Người chơi', roomId, attempts: MAX_RECONNECT_ATTEMPTS, message: `${username||'Người chơi'} mất kết nối quá ${MAX_RECONNECT_ATTEMPTS} lần, đã rời phòng và mất cược.`});
-    io.to(roomId).emit('toast', {message: `💔 ${username||'Người chơi'} mất kết nối ${MAX_RECONNECT_ATTEMPTS} lần, đã bị loại khỏi phòng!`, type:'error'});
+    io.to(roomId).emit('player-reconnect-failed', {userId, username: username || 'Người chơi', roomId, attempts: MAX_RECONNECT_ATTEMPTS, reason: 'disconnected_no_penalty', message: `${username||'Người chơi'} mất kết nối quá ${MAX_RECONNECT_ATTEMPTS} lần, đã rời phòng (không mất cược).`});
+    io.to(roomId).emit('toast', {message: `📡 ${username||'Người chơi'} mất kết nối ${MAX_RECONNECT_ATTEMPTS} lần, đã rời phòng (không mất cược).`, type:'warning'});
   }catch(e){ console.log('finalizeForfeitAndKick error', e.message); }
 }
 
@@ -2891,6 +2909,8 @@ socket.join(roomId);
       }catch(e){}
       try{
         const {data: playersRecheck2} = await supabase.from('room_players').select('*').eq('room_id', roomId);
+        // COUNTING LAST-MAN: neu phong da ket thuc do chi con 1 nguoi (roi phong tu y) thi KHONG ghi de ve waiting / game-cancelled
+        try{ const {data: _roomRecheck} = await supabase.from('rooms').select('status').eq('id', roomId).single(); if(_roomRecheck && _roomRecheck.status==='finished') return; }catch(e){}
         const realRecheck = (playersRecheck2||[]).filter(p=>!p.is_bot);
         const isSoloRecheck = roomId && roomId.startsWith('SOLO-');
         if(!isSoloRecheck && realRecheck.length < 2){
@@ -4308,12 +4328,25 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
     }catch(e){ console.log('register-socket error', e.message); }
   });
 
-  socket.on('leave-room', async ({roomId, userId, username, keepSeat})=>{
+  socket.on('leave-room', async ({roomId, userId, username, keepSeat, intentional, reason})=>{
     try{
       if(roomId) socket.leave(roomId);
-      // FIX: keepSeat=true (app background / văng / doi van sau) -> chi roi socket, GIU nguyen row room_players + ve
+      // FIX: keepSeat=true (app background / vang / doi van sau) -> chi roi socket, GIU nguyen row room_players + ve
       if(keepSeat){
         console.log(`[LEAVE KEEP-SEAT] ${roomId} - ${userId || socket.data.userId} roi tam, giu ve`);
+        return;
+      }
+      // PHAN BIET ROI TU Y vs ROT MANG:
+      // - Nut "Roi phong" (leaveRoom() o client) gui intentional:true / reason:'manual_leave' -> xu thua + tru tien + co the kich hoat last-man.
+      // - Rot mang / tu dong roi (intentional:false, reason:'disconnect'/'network'/'auto') -> GIU GHE, KHONG tru tien, KHONG last-man.
+      //   Duong nay khong nen emit leave-room, nhung neu co emit nham thi server chan o day thay vi xu thua oan.
+      // - Client cu khong gui intentional (undefined) -> giu hanh vi cu: coi la roi tu y (vi leave-room truoc day chi duoc goi tu nut Roi phong).
+      const _leaveReason = (reason || '').toString().toLowerCase();
+      const isIntentionalLeave = (intentional === undefined || intentional === null)
+        ? !(['disconnect','network','reconnect','auto','unload'].includes(_leaveReason))
+        : !!intentional;
+      if(!isIntentionalLeave){
+        console.log(`[LEAVE IGNORED-NON-INTENTIONAL] ${roomId} - ${userId || socket.data.userId} reason=${reason||'disconnect'} -> giu ghe, khong xu thua`);
         return;
       }
       let leavingUserId = userId || socket.data.userId;
@@ -4330,24 +4363,42 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
       }
       if(leavingRoomId && leavingUserId){
         const game = activeGames.get(leavingRoomId);
-        const isPlaying = game && game.roomData && (game.roomData.status === 'playing' || game.roomData.status === 'counting');
-        const betAmount = game ? game.roomData.bet_amount : null;
-        
+        // Lay room row truoc de biet status counting/waiting ngay ca khi chua co game trong activeGames
+        let _roomRowLeave = null;
+        try{ const _rr = await supabase.from('rooms').select('*').eq('id', leavingRoomId).single(); _roomRowLeave = _rr ? _rr.data : null; }catch(e){}
+        const roomStatusLeave = (_roomRowLeave && _roomRowLeave.status) || (game && game.roomData && game.roomData.status) || null;
+        const isPlaying = (game && game.roomData && (game.roomData.status === 'playing' || game.roomData.status === 'counting')) || roomStatusLeave === 'playing' || roomStatusLeave === 'counting';
+        const isCountingNoGame = !game && roomStatusLeave === 'counting';
+        const betAmount = game ? (game.roomData ? game.roomData.bet_amount : null) : (_roomRowLeave ? (_roomRowLeave.bet_amount ?? _roomRowLeave.bet) : null);
+        const feePercentLeave = (_roomRowLeave && _roomRowLeave.fee_percent != null) ? _roomRowLeave.fee_percent : (game && game.roomData ? game.roomData.fee_percent : 6);
+        // FIX QUAN TRONG (root cause last-man khong chay): _leaveTotal / _leaveTicketCount phai khai bao NGOAI block forfeit.
+        // Ban cu khai const ben trong if(!alreadyForfeited) roi dung lai o emit player-left ben ngoai -> ReferenceError,
+        // catch o ngoai nuot loi, toan bo phan sau (transferHost / sync / settleLastManStanding) khong bao gio chay khi dang quay.
+        let _leaveTotal = 0;
+        let _leaveTicketCount = 1;
+        let _leaveIsDemo = false;
+
         if(isPlaying && betAmount){
-          if(!game.forfeitedPlayers) game.forfeitedPlayers = [];
-          if(!game.forfeitedAmount) game.forfeitedAmount = 0;
-          const alreadyForfeited = game.forfeitedPlayers.some(p => p.user_id === leavingUserId);
+          if(game){
+            if(!game.forfeitedPlayers) game.forfeitedPlayers = [];
+            if(!game.forfeitedAmount) game.forfeitedAmount = 0;
+          }
+          const alreadyForfeited = game ? game.forfeitedPlayers.some(p => p.user_id === leavingUserId) : false;
           if(!alreadyForfeited){
-            const _leaveRow = game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===leavingUserId) : null;
-            const _leaveTicketCount = _leaveRow ? getTicketCountForPlayer(_leaveRow) : 1;
-            const _leaveTotal = (betAmount||0) * _leaveTicketCount;
+            // Lay so ve cua nguoi roi: uu tien originalPlayers (dang quay), fallback row room_players (dang counting, chua co game)
+            let _leaveRow = game && game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===leavingUserId) : null;
+            if(!_leaveRow){
+              try{ const _lr = await supabase.from('room_players').select('*').eq('room_id', leavingRoomId).eq('user_id', leavingUserId).maybeSingle(); if(_lr && _lr.data) _leaveRow = _lr.data; }catch(e){}
+            }
+            _leaveTicketCount = _leaveRow ? getTicketCountForPlayer(_leaveRow) : 1;
+            _leaveTotal = (betAmount||0) * _leaveTicketCount;
             console.log(`Player ${leavingUserId} left during game ${leavingRoomId}, deducting ${_leaveTotal} (${_leaveTicketCount} ve x ${betAmount})`);
             try{
               const prof = await getProfileById(leavingUserId);
               if(prof){
-                const playerInGame = game.originalPlayers ? game.originalPlayers.find(pl => pl.user_id === leavingUserId) : null;
+                const playerInGame = _leaveRow || (game && game.originalPlayers ? game.originalPlayers.find(pl => pl.user_id === leavingUserId) : null);
                 const isDemo = playerInGame ? playerInGame.is_demo : false;
-                
+                _leaveIsDemo = isDemo;
                 if(isDemo){
                   const newDemo = Math.max(0, (prof.demo_balance || 0) - _leaveTotal);
                   await supabase.from('profiles').update({ demo_balance: newDemo }).eq('id', leavingUserId);
@@ -4358,14 +4409,15 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
                     await supabase.from('transactions').insert([{user_id: leavingUserId, type:'forfeit', amount: -_leaveTotal, room_id: leavingRoomId, description: `Rời phòng khi đang quay - mất cược ${_leaveTotal} (${_leaveTicketCount} vé)`}]);
                   }
                 }
-                game.forfeitedPlayers.push({user_id: leavingUserId, username: leavingUsername, bet: betAmount, betTotal: _leaveTotal, ticketCount: _leaveTicketCount, is_demo: isDemo});
-                game.forfeitedAmount += _leaveTotal;
-                
+                if(game){
+                  game.forfeitedPlayers.push({user_id: leavingUserId, username: leavingUsername, bet: betAmount, betTotal: _leaveTotal, ticketCount: _leaveTicketCount, is_demo: isDemo});
+                  game.forfeitedAmount += _leaveTotal;
+                }
                 io.to(leavingRoomId).emit('player-forfeited', {
-                  userId: leavingUserId, 
+                  userId: leavingUserId,
                   username: leavingUsername || 'Người chơi',
                   forfeitedAmount: _leaveTotal, betPerTicket: betAmount, ticketCount: _leaveTicketCount,
-                  totalForfeited: game.forfeitedAmount,
+                  totalForfeited: game ? game.forfeitedAmount : _leaveTotal,
                   isDemo: isDemo,
                   message: `${leavingUsername || 'Người chơi'} đã rời phòng khi đang quay, mất ${betAmount.toLocaleString()} xu ${isDemo ? '(demo)' : ''} vào pot!`
                 });
@@ -4374,13 +4426,13 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
             }catch(e){ console.log('forfeit deduct error', e.message); }
           }
         }
-        
+
         await supabase.from('room_players').delete().eq('room_id', leavingRoomId).eq('user_id', leavingUserId);
         // Xoa trang thai san sang cua nguoi roi de chu phong khong thay badge cu
         if(roomReadyStates.has(leavingRoomId)) roomReadyStates.get(leavingRoomId).delete(leavingUserId);
         // WIN-LIMIT AM THAM: nguoi roi thi khong can doi ho win nua, tranh ket chan
         try{ onWinLimitPlayerLeft(leavingRoomId, leavingUserId); }catch(e){}
-        io.to(leavingRoomId).emit('player-left', {userId: leavingUserId, username: leavingUsername || 'Người chơi', roomId: leavingRoomId, wasPlaying: !!isPlaying, forfeited: isPlaying ? _leaveTotal : 0, betPerTicket: betAmount, ticketCount: _leaveTicketCount});
+        io.to(leavingRoomId).emit('player-left', {userId: leavingUserId, username: leavingUsername || 'Người chơi', roomId: leavingRoomId, wasPlaying: !!isPlaying, forfeited: isPlaying ? _leaveTotal : 0, betPerTicket: betAmount, ticketCount: _leaveTicketCount, reason: 'manual_leave', intentional: true});
         io.to(leavingRoomId).emit('ticket-ready-update', { roomId: leavingRoomId, userId: leavingUserId, username: leavingUsername || 'Người chơi', isReady: false, showBadge: false });
         const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', leavingRoomId);
         const { data: roomRowForLeave } = await supabase.from('rooms').select('host_id').eq('id', leavingRoomId).single();
@@ -4465,12 +4517,32 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
             io.to(leavingRoomId || roomId).emit('sync-complete', {roomId: leavingRoomId || roomId, reason:'no_real_players', got:0, expected:0});
             io.to(leavingRoomId || roomId).emit('room-closed', {roomId: leavingRoomId || roomId, reason:'no_players'});
           } else if(stillInRoom.length === 1 && game.roomData && game.roomData.status !== 'finished'){
-            // LAST MAN: chi khi tu y roi phong (leaveRoom()) moi xu thang luon. Mat ket noi khong tinh.
+            // LAST MAN: chi khi tu y roi phong (leaveRoom() intentional) moi xu thang luon. Mat ket noi khong tinh.
             await settleLastManStanding(leavingRoomId, game, remainingPlayers);
           } else if(isPlaying && stillInRoom.length > 1){
             const originalCount = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers.filter(x=>!x.is_bot)) : (remainingPlayers.length + (game.forfeitedPlayers ? game.forfeitedPlayers.length : 0) + 1);
             const totalPot = originalCount * betAmount;
             io.to(leavingRoomId).emit('pot-updated', {totalPot, forfeitedAmount: game.forfeitedAmount || 0, remainingCount: stillInRoom.length});
+          }
+        } else if(isCountingNoGame){
+          // DANG DEM NGUOC, chua co game trong activeGames, gio chi con 1 nguoi that -> nguoi do thang last-man (lay tien forfeit cua nguoi vua roi)
+          const stillInRoomCounting = (remainingPlayers||[]).filter(p=>!p.is_bot);
+          console.log(`[LEAVE DECISION COUNTING] ${leavingRoomId} - stillInRoom=${stillInRoomCounting.length} forfeited=${_leaveTotal} bet=${betAmount}`);
+          if(stillInRoomCounting.length === 1 && _leaveTotal > 0){
+            await settleCountingLastManStanding(leavingRoomId, stillInRoomCounting[0], _leaveTotal, betAmount, feePercentLeave);
+          } else if(stillInRoomCounting.length === 1 && _leaveTotal <= 0){
+            // Counting nhung bet=0 (phong 0 xu) -> khong co tien de tra, chi huy dem nguoc va ve waiting
+            await supabase.from('rooms').update({status:'waiting'}).eq('id', leavingRoomId);
+            io.to(leavingRoomId).emit('game-cancelled', {reason:'only_one_left', current: 1});
+            io.to(leavingRoomId).emit('toast', {message: 'Chỉ còn 1 người trong phòng, đã hủy bắt đầu. Mời thêm bạn vào!', type:'warning'});
+          }
+        } else if(!game){
+          // DANG CHO (waiting): chua quay, chua co pot -> KHONG cong bo thang / KHONG tra tien.
+          // Chi thong bao la can them nguoi moi bat dau duoc, giu phong o waiting.
+          const stillInRoomWaiting = (remainingPlayers||[]).filter(p=>!p.is_bot);
+          if(stillInRoomWaiting.length === 1){
+            io.to(leavingRoomId).emit('room-waiting-single', {roomId: leavingRoomId, userId: stillInRoomWaiting[0].user_id, username: stillInRoomWaiting[0].username, remaining: 1});
+            io.to(leavingRoomId).emit('toast', {message: `Chỉ còn 1 người trong phòng (${stillInRoomWaiting[0].username || 'Bạn'}). Cần ít nhất 2 người mới bắt đầu được!`, type:'warning'});
           }
         }
       }

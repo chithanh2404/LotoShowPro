@@ -832,6 +832,50 @@ function generateTicketsForColors(colorsArray, excludedByColor){
   return out;
 }
 
+// ===== BO VE 36 - 6 MAU x 6 VE =====
+// Bo co dinh theo yeu cau:
+//   Hong (#ff007f) x 6, Vang (#FFD700) x 6, Cam (#ff6b35) x 6,
+//   Tim (#9c27b0) x 6, Xanh (#00d2ff) x 6, Nau (#795548) x 6  =>  tong 36 ve.
+// Luat:
+//   - Moi ve 15 so, 3 hang x 9 cot, moi hang 5 so.
+//   - 6 ve CUNG MAU gop lai dung het 1-90, doi mot khong trung so nao.
+//   - Ve KHAC MAU trung so thoai mai (moi mau co bo 1-90 rieng).
+// Thu tu tra: Hong 1-6, Vang 1-6, Cam 1-6, Tim 1-6, Xanh 1-6, Nau 1-6.
+const TICKET_SET_36_COLORS = [
+  {name: 'Hồng', color: '#ff007f'},
+  {name: 'Vàng', color: '#FFD700'},
+  {name: 'Cam', color: '#ff6b35'},
+  {name: 'Tím', color: '#9c27b0'},
+  {name: 'Xanh', color: '#00d2ff'},
+  {name: 'Nâu', color: '#795548'},
+];
+function generate36TicketSet(excludedByColor){
+  const colorsArray = [];
+  const meta = [];
+  TICKET_SET_36_COLORS.forEach((c, colorIndex)=>{
+    for(let i=0;i<6;i++){
+      colorsArray.push(c.color);
+      meta.push({colorName: c.name, color: c.color, colorIndex, indexInColor: i+1});
+    }
+  });
+  const generated = generateTicketsForColors(colorsArray, excludedByColor);
+  return generated.map((g, i)=> ({
+    ticket: g.ticket,
+    color: g.color,
+    colorName: meta[i].colorName,
+    colorIndex: meta[i].colorIndex,
+    indexInColor: meta[i].indexInColor,
+  }));
+}
+async function collectExcludedByColorFromRoom(roomId){
+  if(!roomId) return null;
+  try{
+    const {data: _roomPlayers} = await supabase.from('room_players').select('ticket, ticket_color').eq('room_id', String(roomId));
+    if(_roomPlayers && _roomPlayers.length>0) return collectUsedNumbersByColor(_roomPlayers);
+  }catch(e){}
+  return null;
+}
+
 // ===== MULTI-VE: 1 nguoi duoc chon nhieu ve, moi ve = 1 phan cuoc =====
 // Luu tru: KHONG them cot DB moi. Ve luu trong cot `ticket` cu:
 // - 1 ve: ticket = ve 3x9 nhu cu, ticket_color = string
@@ -1837,10 +1881,29 @@ app.get('/api/tickets/generate', async (req,res)=>{
       if(_roomPlayers && _roomPlayers.length>0) excludedByColor = collectUsedNumbersByColor(_roomPlayers);
     }catch(e){}
   }
+  // Preset bo 36: ?preset=36 hoac ?set=36 -> tra dung bo 36 ve 6 mau co dinh, khong dung defaultColors.
+  if(req.query.preset==='36' || req.query.set==='36' || req.query.preset==='bo-36'){
+    let excluded36 = null;
+    if(req.query.roomId) excluded36 = await collectExcludedByColorFromRoom(req.query.roomId);
+    const tickets36 = generate36TicketSet(excluded36);
+    return res.json({total: 36, colors: TICKET_SET_36_COLORS, tickets: tickets36});
+  }
   const generated = generateTicketsForColors(colorsArray, excludedByColor);
   const tickets = generated.map((g,i)=> ({ticket: g.ticket, color: g.color, colorIndex: colorIndexArray[i]}));
   res.json({tickets});
 });
+
+// BO VE 36 - endpoint rieng, luon tra dung 36 ve theo 6 mau co dinh.
+// GET /api/tickets/generate-36  (alias: /api/tickets/set-36)
+// Query tuy chon: ?roomId=... -> ve moi tranh so cua ve CUNG MAU da co trong phong do (best-effort).
+// Response: {total: 36, colors: [{name, color} x 6], tickets: [{ticket, color, colorName, colorIndex, indexInColor} x 36]}
+async function handleGenerate36(req, res){
+  const excluded = await collectExcludedByColorFromRoom(req.query.roomId);
+  const tickets = generate36TicketSet(excluded);
+  res.json({total: 36, colors: TICKET_SET_36_COLORS, tickets});
+}
+app.get('/api/tickets/generate-36', handleGenerate36);
+app.get('/api/tickets/set-36', handleGenerate36);
 
 app.post('/api/rooms', async (req,res)=>{
   const {hostId, name, password, betAmount, maxPlayers, ticket, isDemo, gameType, gameId, roomId} = req.body;

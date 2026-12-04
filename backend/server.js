@@ -1770,6 +1770,10 @@ app.get('/api/users/:userId/active-room', async (req, res) => {
 
 // ===== SOCKET.IO GAME LOOP =====
 const activeGames = new Map();
+// WINNER ANNOUNCE: banner ten nguoi thang song 10s (hien sau 500ms) + confetti 9s.
+// game-finished-can-restart CHI duoc gui SAU khi banner tat, neu khong client auto-ready/auto-start
+// se ep vao van moi khi banner van dang hien, nut San sang / Cho san sang bi hien trong luc quay so.
+const WINNER_ANNOUNCE_MS = 10500;
 const roomAudioModes = new Map(); // audio mode sync
 const roomReadyStates = new Map(); // roomId -> Map(userId -> isReady)
 const roomHosts = new Map(); // roomId -> hostId cache
@@ -2999,13 +3003,16 @@ socket.join(roomId);
                 betRefunded: bet,
                 isDraw: true
               });
-              io.to(roomId).emit('game-finished-can-restart', {
-                roomId,
-                canRestart: true,
-                isDraw: true,
-                message: `Hòa! Cùng thắng số ${num} - tiền cược được hoàn lại`
-              });
-              io.to(roomId).emit('room-status', {status:'waiting'});
+              // DELAY: doi het thong bao hoa (10.5s) roi moi cho phep restart - neu gui ngay, client se auto-ready/start khi banner van hien.
+              setTimeout(()=>{
+                io.to(roomId).emit('game-finished-can-restart', {
+                  roomId,
+                  canRestart: true,
+                  isDraw: true,
+                  message: `Hòa! Cùng thắng số ${num} - tiền cược được hoàn lại`
+                });
+                io.to(roomId).emit('room-status', {status:'waiting'});
+              }, WINNER_ANNOUNCE_MS);
             }
           }, winCheckInterval);
           return;
@@ -3173,12 +3180,15 @@ socket.join(roomId);
                 winningTicketCount: winningTicketCount
               });
 
-              io.to(roomId).emit('game-finished-can-restart', {
-                roomId,
-                canRestart: true,
-                message: winnersFound.length>1 ? `Có ${winnersFound.length} người cùng thắng, pot chia đều!` : 'Ván kết thúc, có thể bắt đầu lại'
-              });
-              io.to(roomId).emit('room-status', {status:'waiting'});
+              // DELAY: doi het banner ten nguoi thang (10.5s) roi moi cho phep restart.
+              setTimeout(()=>{
+                io.to(roomId).emit('game-finished-can-restart', {
+                  roomId,
+                  canRestart: true,
+                  message: winnersFound.length>1 ? `Có ${winnersFound.length} người cùng thắng, pot chia đều!` : 'Ván kết thúc, có thể bắt đầu lại'
+                });
+                io.to(roomId).emit('room-status', {status:'waiting'});
+              }, WINNER_ANNOUNCE_MS);
             }
           }, winCheckInterval);
           
@@ -3406,12 +3416,15 @@ socket.join(roomId);
                 finalSpinCompleted: true
               });
 
-              // Đảm bảo nút bắt đầu lại được mở cho ván mới
-              io.to(roomId).emit('game-finished-can-restart', {
-                roomId,
-                canRestart: true,
-                message: 'Ván kết thúc, có thể bắt đầu lại'
-              });
+              // DELAY: doi het banner ten nguoi thang (10.5s) roi moi cho phep restart.
+              setTimeout(()=>{
+                io.to(roomId).emit('game-finished-can-restart', {
+                  roomId,
+                  canRestart: true,
+                  message: 'Ván kết thúc, có thể bắt đầu lại'
+                });
+                io.to(roomId).emit('room-status', {status:'waiting'});
+              }, WINNER_ANNOUNCE_MS);
             }
           }, winCheckInterval);
           
@@ -4427,6 +4440,12 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
             await supabase.from('rooms').update({status:'finished', winner_id: winner.user_id}).eq('id',leavingRoomId);
             io.to(leavingRoomId).emit('game-won', {winner: winner, winAmount, fee, totalPot, reason:'last_man_standing', leftCount: originalCount -1, forfeitedAmount: game.forfeitedAmount || 0});
             io.to(leavingRoomId).emit('toast', {message: `Người chơi cuối cùng ${winner.username || 'Bạn'} thắng ${winAmount.toLocaleString()} xu vì mọi người đã rời phòng!`, type:'success'});
+            // DELAY: truoc day truong hop nay KHONG gui can-restart nen client ket _canRestart=false.
+            // Gui sau 10.5s nhu cac truong hop thang khac.
+            setTimeout(()=>{
+              io.to(leavingRoomId).emit('game-finished-can-restart', {roomId: leavingRoomId, canRestart: true, message: 'Ván kết thúc, có thể bắt đầu lại'});
+              io.to(leavingRoomId).emit('room-status', {status:'waiting'});
+            }, WINNER_ANNOUNCE_MS);
           } else if(isPlaying && stillInRoom.length > 1){
             const originalCount = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers.filter(x=>!x.is_bot)) : (remainingPlayers.length + (game.forfeitedPlayers ? game.forfeitedPlayers.length : 0) + 1);
             const totalPot = originalCount * betAmount;

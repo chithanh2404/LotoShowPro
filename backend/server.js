@@ -867,6 +867,55 @@ function generate36TicketSet(excludedByColor){
     indexInColor: meta[i].indexInColor,
   }));
 }
+
+// ===== BO VE 36 DUNG CHUNG CHO 1 PHONG =====
+// 1 phong = 1 bo 36 ve duy nhat, server giu, tat ca may trong phong deu lay cung bo do.
+// - Nguoi tao phong gui kem bo 36 ma minh vua chon (ticketPool) trong POST /api/rooms -> server luu lam bo chung.
+// - Nguoi vao sau / doi ve: GET /api/tickets/generate-36?roomId=... luon tra ve bo chung da luu, KHONG sinh moi.
+// - Phong cu (tao truoc ban fix, chua co bo luu): lan fetch dau tien sinh 1 bo moi va luu lai, cac lan sau tra cung bo do.
+// - Chi luu RAM (khong them cot DB): server restart thi bo se sinh lai o lan fetch dau tien sau restart;
+//   ve dang choi cua tung nguoi van giu nguyen (client tu them ve dang choi vao danh sach hien thi neu ve do khong co trong bo moi).
+const roomTicketPools = new Map(); // roomId -> {tickets: [36 x {ticket,color,colorName,colorIndex,indexInColor}], createdAt}
+function normalizePoolTicketEntry(e, fallbackIndex){
+  try{
+    if(!e) return null;
+    const t = (e && e.ticket) ? e.ticket : e;
+    if(!isValidLotoTicket(t)) return null;
+    const col = (e && (e.color || e.ticketColor || e.ticket_color)) ? (e.color || e.ticketColor || e.ticket_color) : null;
+    if(typeof col !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(col)) return null;
+    let meta = null;
+    for(let i=0;i<TICKET_SET_36_COLORS.length;i++){ if(TICKET_SET_36_COLORS[i].color.toLowerCase()===col.toLowerCase()){ meta = TICKET_SET_36_COLORS[i]; break; } }
+    const idx = (typeof fallbackIndex==='number') ? fallbackIndex : 0;
+    const colorIndex = (e && typeof e.colorIndex==='number') ? e.colorIndex : (meta ? TICKET_SET_36_COLORS.indexOf(meta) : Math.floor(idx/6));
+    const indexInColor = (e && typeof e.indexInColor==='number') ? e.indexInColor : ((idx % 6)+1);
+    return {ticket: t, color: col, colorName: (e && e.colorName) ? e.colorName : (meta ? meta.name : ''), colorIndex, indexInColor};
+  }catch(e){ return null; }
+}
+function normalizeTicketPool(pool){
+  if(!Array.isArray(pool)) return null;
+  const out = [];
+  const seen = new Set();
+  for(let i=0;i<pool.length;i++){
+    const n = normalizePoolTicketEntry(pool[i], i);
+    if(!n) continue;
+    const k = JSON.stringify(n.ticket);
+    if(seen.has(k)) continue; // bo trung ve (cung so, cung vi tri)
+    seen.add(k);
+    out.push(n);
+  }
+  if(out.length!==36) return null; // phai du 36 ve hop le, khong trung -> khong nhan bo thieu / bo loi
+  return out;
+}
+async function getOrCreateRoomTicketPool(roomId){
+  if(!roomId) return null;
+  const key = String(roomId);
+  const existing = roomTicketPools.get(key);
+  if(existing) return existing.tickets;
+  const excluded = await collectExcludedByColorFromRoom(key);
+  const tickets = generate36TicketSet(excluded);
+  roomTicketPools.set(key, {tickets, createdAt: Date.now()});
+  return tickets;
+}
 async function collectExcludedByColorFromRoom(roomId){
   if(!roomId) return null;
   try{
@@ -1898,7 +1947,13 @@ app.get('/api/tickets/generate', async (req,res)=>{
 // Query tuy chon: ?roomId=... -> ve moi tranh so cua ve CUNG MAU da co trong phong do (best-effort).
 // Response: {total: 36, colors: [{name, color} x 6], tickets: [{ticket, color, colorName, colorIndex, indexInColor} x 36]}
 async function handleGenerate36(req, res){
-  const excluded = await collectExcludedByColorFromRoom(req.query.roomId);
+  const roomId = req.query.roomId;
+  if(roomId){
+    // PHONG THAT: tra ve bo chung da luu (hoac sinh + luu 1 lan neu phong cu chua co bo), KHONG sinh bo moi moi lan fetch.
+    const tickets = await getOrCreateRoomTicketPool(roomId);
+    return res.json({total: 36, colors: TICKET_SET_36_COLORS, tickets, roomId: String(roomId), sharedPool: true});
+  }
+  const excluded = await collectExcludedByColorFromRoom(null);
   const tickets = generate36TicketSet(excluded);
   res.json({total: 36, colors: TICKET_SET_36_COLORS, tickets});
 }
@@ -1911,6 +1966,9 @@ app.post('/api/rooms', async (req,res)=>{
   const isCaro = (gameType==='caro' || gameId==='caro' || (name&&name.toLowerCase().includes('caro')) || (roomId&&roomId.startsWith('CARO-')));
   const id = roomId || (isCaro ? 'CARO-'+nanoid(6).toUpperCase() : 'LOTO-'+nanoid(6).toUpperCase());
   const fee = isCaro ? 10 : 6;
+  // BO 36 DUNG CHUNG: neu client gui kem bo 36 vua chon luc tao phong (ticketPool) thi luu lam bo chung cua phong.
+  const _poolFromClient = !isCaro ? normalizeTicketPool(req.body.ticketPool || req.body.ticket_pool || req.body.pool36) : null;
+  if(_poolFromClient) roomTicketPools.set(id, {tickets: _poolFromClient, createdAt: Date.now()});
   // VALIDATE VE: neu client gui ve len luc tao phong ma ve sai luat thi KHONG NHAN, khong tu sinh ve khac thay the.
   if(!isCaro && _clientTicketsCreate && _clientTicketsCreate.length===0){
     return res.status(400).json({ok:false, error:'Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số.'});
@@ -1919,6 +1977,7 @@ app.post('/api/rooms', async (req,res)=>{
   try{
     const {data: existing} = await supabase.from('rooms').select('id').eq('id', id).single();
     if(existing){
+      if(_poolFromClient && !roomTicketPools.has(id)) roomTicketPools.set(id, {tickets: _poolFromClient, createdAt: Date.now()});
       return res.json(existing);
     }
   }catch(e){}
@@ -2115,6 +2174,16 @@ app.get('/api/rooms/:roomId/taken-tickets', async (req,res)=>{
     if(error) return res.status(500).json({error: error.message});
     const takenTickets = flattenTakenTickets(players||[]);
     res.json({roomId, takenTickets, count: takenTickets.length});
+  }catch(e){
+    res.status(500).json({error: e.message});
+  }
+});
+
+// Alias ro rang cho bo chung cua phong (cung du lieu voi generate-36?roomId=...).
+app.get('/api/rooms/:roomId/ticket-pool', async (req,res)=>{
+  try{
+    const tickets = await getOrCreateRoomTicketPool(req.params.roomId);
+    res.json({total: 36, colors: TICKET_SET_36_COLORS, tickets, roomId: String(req.params.roomId), sharedPool: true});
   }catch(e){
     res.status(500).json({error: e.message});
   }

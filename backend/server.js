@@ -5,6 +5,7 @@ import { Server } from 'socket.io';
 import http from 'http';
 import dotenv from 'dotenv';
 import { nanoid } from 'nanoid';
+import crypto from 'crypto';
 
 dotenv.config();
 
@@ -473,6 +474,51 @@ function getRandomInCol(c){
 function columnHas(ticket,val,c){
   for(let r=0;r<3;r++) if(ticket[r][c]===val) return true;
   return false;
+}
+// ===== VALIDATE VE LOTO: ve do client gui len phai dung luat nhu ve server tu sinh =====
+// - 3 hang, 9 cot, moi hang dung 5 so, 4 o trong
+// - Cot c chi duoc so trong khoang cua cot do: 0:1-9, 1:10-19, 2:20-29, 3:30-39, 4:40-49, 5:50-59, 6:60-69, 7:70-79, 8:80-90
+// - Khong trung so trong toan ve, moi cot 1-3 so (giong generateLotoTicket)
+// - Sai luat -> KHONG NHAN, khong tu doi ve cua nguoi choi. Chi tra loi, de client chon lai ve khac.
+// - Ve dang choi cua nguoi choi KHONG BAO GIO bi tu doi: ham nay chi dung luc vao phong / doi ve.
+function isValidLotoTicket(ticket){
+  if(!Array.isArray(ticket) || ticket.length !== 3) return false;
+  const ranges = [[1,9],[10,19],[20,29],[30,39],[40,49],[50,59],[60,69],[70,79],[80,90]];
+  const seen = new Set();
+  for(let r=0;r<3;r++){
+    const row = ticket[r];
+    if(!Array.isArray(row) || row.length !== 9) return false;
+    let count = 0;
+    for(let c=0;c<9;c++){
+      const v = row[c];
+      if(v === null || v === undefined) continue;
+      if(typeof v !== 'number' || !Number.isInteger(v)) return false;
+      const [min,max] = ranges[c];
+      if(v < min || v > max) return false;
+      if(seen.has(v)) return false;
+      seen.add(v);
+      count++;
+    }
+    if(count !== 5) return false;
+  }
+  for(let c=0;c<9;c++){
+    let colCount = 0;
+    for(let r=0;r<3;r++) if(ticket[r][c] !== null && ticket[r][c] !== undefined) colCount++;
+    if(colCount < 1 || colCount > 3) return false;
+  }
+  if(seen.size !== 15) return false;
+  return true;
+}
+// ===== FISHER-YATES: xao 1-90 that ngau nhien, thay cho sort(()=>Math.random()-0.5) bi lech =====
+// sort() voi comparator ngau nhien khong tao hoan vi deu: so nho co xu huong ra som hon so lon.
+// Fisher-Yates + crypto.randomInt cho moi hoan vi 1-90 co xac suat nhu nhau.
+function shuffleNumbers90(){
+  const arr = Array.from({length:90},(_,i)=>i+1);
+  for(let i=arr.length-1;i>0;i--){
+    const j = crypto.randomInt(i+1);
+    const tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+  }
+  return arr;
 }
 function checkWin(ticket, drawnSet){
   if(!ticket || !drawnSet) return false;
@@ -1373,6 +1419,10 @@ app.post('/api/rooms', async (req,res)=>{
   const isCaro = (gameType==='caro' || gameId==='caro' || (name&&name.toLowerCase().includes('caro')) || (roomId&&roomId.startsWith('CARO-')));
   const id = roomId || (isCaro ? 'CARO-'+nanoid(6).toUpperCase() : 'LOTO-'+nanoid(6).toUpperCase());
   const fee = isCaro ? 10 : 6;
+  // VALIDATE VE: neu client gui ve len luc tao phong ma ve sai luat thi KHONG NHAN, khong tu sinh ve khac thay the.
+  if(!isCaro && ticket && !isValidLotoTicket(ticket)){
+    return res.status(400).json({ok:false, error:'Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số.'});
+  }
   // Check if room already exists (for custom roomId)
   try{
     const {data: existing} = await supabase.from('rooms').select('id').eq('id', id).single();
@@ -2090,6 +2140,10 @@ socket.join(roomId);
       return socket.emit('error','Phòng đã đầy ('+maxPlayersAllowed+' người)! Vui lòng chọn phòng khác.');
     }
     if(!existList || existList.length===0){
+      // VALIDATE VE: ve do client gui len luc vao phong phai dung luat, sai luat thi KHONG NHAN, khong tu doi ve.
+      if(ticket && !isValidLotoTicket(ticket)){
+        return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vui lòng chọn vé khác.');
+      }
       const finalTicket = ticket || generateLotoTicket();
       const username = await getUsernameById(userId);
       const color = ticketColor || '#'+Math.floor(Math.random()*16777215).toString(16);
@@ -2463,6 +2517,10 @@ socket.join(roomId);
 
 
   socket.on('create-solo', async ({userId, botCount, betAmount, ticket, ticketColor, isDemo})=>{
+    // VALIDATE VE: ve do client gui len luc tao phong SOLO phai dung luat, sai luat thi KHONG NHAN.
+    if(ticket && !isValidLotoTicket(ticket)){
+      return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vui lòng chọn vé khác.');
+    }
     const roomId = 'SOLO-'+nanoid(6).toUpperCase();
     const fee = Math.max(5, 20 - (botCount-1)*2);
     await supabase.from('rooms').insert({id:roomId, host_id:userId, bet_amount:betAmount, max_players:botCount+1, fee_percent:fee, status:'waiting', name:`Solo ${botCount} bot`});
@@ -2618,7 +2676,7 @@ socket.join(roomId);
       }catch(e){ console.log('recheck error', e.message); }
 
       await supabase.from('rooms').update({status:'playing', current_numbers:[]}).eq('id',roomId);
-      const allNumbers = Array.from({length:90},(_,i)=>i+1).sort(()=>Math.random()-0.5);
+      const allNumbers = shuffleNumbers90(); // Fisher-Yates, thay cho sort(()=>Math.random()-0.5) bi lech
       const drawn = [];
       const drawnSet = new Set();
       const {data: players} = await supabase.from('room_players').select('*').eq('room_id',roomId);
@@ -3454,6 +3512,10 @@ socket.join(roomId);
   socket.on('change-ticket', async ({roomId, userId, ticket, ticketColor, isDemo})=>{
     try{
       if(!roomId || !userId || !ticket) return socket.emit('error','Thiếu thông tin vé');
+      // VALIDATE VE: ve moi do client gui len luc doi ve phai dung luat, sai luat thi KHONG NHAN, giu nguyen ve cu.
+      if(!isValidLotoTicket(ticket)){
+        return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vé cũ vẫn được giữ nguyên.');
+      }
       const game = activeGames.get(roomId);
       if(game && game.isDrawing){
         return socket.emit('error','Phòng đang quay, không thể đổi vé');

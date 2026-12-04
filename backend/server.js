@@ -509,6 +509,82 @@ function isValidLotoTicket(ticket){
   if(seen.size !== 15) return false;
   return true;
 }
+
+// ===== MULTI-VE: 1 nguoi duoc chon nhieu ve, moi ve = 1 phan cuoc =====
+// Luu tru: KHONG them cot DB moi. Ve luu trong cot `ticket` cu:
+// - 1 ve: ticket = ve 3x9 nhu cu, ticket_color = string
+// - N ve: ticket = [ve1, ve2, ...], ticket_color = [mau1, mau2, ...]
+// Client gui: {tickets:[{ticket,color}...]} hoac {ticket, ticketColor} cu (1 ve).
+// normalizePlayerTickets(p) luon tra [{ticket, color, index}] de moi cho dung chung.
+function normalizePlayerTickets(p){
+  if(!p) return [];
+  try{
+    if(Array.isArray(p.tickets) && p.tickets.length>0){
+      const out=[];
+      for(let i=0;i<p.tickets.length;i++){
+        const e=p.tickets[i];
+        if(!e) continue;
+        const t = (e && e.ticket) ? e.ticket : e;
+        const col = (e && (e.color||e.ticketColor||e.ticket_color)) ? (e.color||e.ticketColor||e.ticket_color) : (Array.isArray(p.ticket_color)? (p.ticket_color[i]||'#00d2ff') : (p.ticket_color||'#00d2ff'));
+        if(isValidLotoTicket(t)) out.push({ticket:t, color:col, index:out.length});
+      }
+      if(out.length>0) return out;
+    }
+    const tk = p.ticket;
+    if(Array.isArray(tk) && tk.length>0 && Array.isArray(tk[0]) && Array.isArray(tk[0][0])){
+      // ticket = [ve1, ve2] (multi)
+      const out=[];
+      for(let i=0;i<tk.length;i++){
+        if(!isValidLotoTicket(tk[i])) continue;
+        const col = Array.isArray(p.ticket_color) ? (p.ticket_color[i]||'#00d2ff') : (p.ticket_color||'#00d2ff');
+        out.push({ticket:tk[i], color:col, index:out.length});
+      }
+      if(out.length>0) return out;
+    }
+    if(isValidLotoTicket(tk)){
+      return [{ticket:tk, color: p.ticket_color||'#00d2ff', index:0}];
+    }
+  }catch(e){}
+  return [];
+}
+function getTicketCountForPlayer(p){ const n = normalizePlayerTickets(p).length; return n>0 ? n : 1; }
+function getTotalTicketsForPlayers(list){ let s=0; for(const p of (list||[])){ s += getTicketCountForPlayer(p); } return s; }
+function packTicketsForDB(list){
+  // list: [{ticket, color}] -> {ticket, ticket_color} de insert DB
+  if(!list || list.length===0){ const t=generateLotoTicket(); return {ticket:t, ticket_color:'#00d2ff'}; }
+  if(list.length===1) return {ticket:list[0].ticket, ticket_color:list[0].color||'#00d2ff'};
+  return {ticket: list.map(x=>x.ticket), ticket_color: list.map(x=>x.color||'#00d2ff')};
+}
+function extractTicketsFromClient(obj){
+  // obj co the la req.body, socket payload {tickets, ticket, ticketColor, ticketColors}
+  if(!obj) return null;
+  try{
+    if(Array.isArray(obj.tickets) && obj.tickets.length>0){
+      const out=[];
+      for(const e of obj.tickets){
+        if(!e) continue;
+        const t = (e && e.ticket) ? e.ticket : e;
+        const col = (e && (e.color||e.ticketColor||e.ticket_color)) ? (e.color||e.ticketColor||e.ticket_color) : (obj.ticketColor||obj.ticket_color||'#00d2ff');
+        if(isValidLotoTicket(t)) out.push({ticket:t, color:col});
+      }
+      if(out.length>0) return out;
+      // tickets gui len nhung ve loi -> tra [] de caller bao loi, khong tu sinh ve khac
+      return [];
+    }
+    if(obj.ticket){
+      if(isValidLotoTicket(obj.ticket)) return [{ticket: obj.ticket, color: obj.ticketColor||obj.ticket_color||'#00d2ff'}];
+      return [];
+    }
+  }catch(e){}
+  return null; // khong gui ve -> caller tu sinh
+}
+function flattenTakenTickets(players){
+  const out=[];
+  for(const p of (players||[])){
+    for(const t of normalizePlayerTickets(p)) out.push(t.ticket);
+  }
+  return out;
+}
 // ===== FISHER-YATES: xao 1-90 that ngau nhien, thay cho sort(()=>Math.random()-0.5) bi lech =====
 // sort() voi comparator ngau nhien khong tao hoan vi deu: so nho co xu huong ra som hon so lon.
 // Fisher-Yates + crypto.randomInt cho moi hoan vi 1-90 co xac suat nhu nhau.
@@ -712,6 +788,10 @@ app.get('/api/user/profile', async (req,res)=>{
   }
 });
 
+// ===== PHI RUT TIEN: 6% - rut X thi phi = floor(X*6%), thuc nhan = X - phi. So du tru = X (goc), admin chuyen khoan = thuc nhan. =====
+const WITHDRAW_FEE_PERCENT = 6;
+function calcWithdrawFee(amount){ const a = Math.max(0, Math.floor(Number(amount)||0)); const fee = Math.floor(a * WITHDRAW_FEE_PERCENT / 100); return {fee, net: a - fee, feePercent: WITHDRAW_FEE_PERCENT}; }
+function withWithdrawFee(w){ if(!w) return w; const c = calcWithdrawFee(w.amount); return {...w, fee: (w.fee!=null? w.fee: c.fee), feePercent: WITHDRAW_FEE_PERCENT, netAmount: (w.net_amount!=null? w.net_amount: c.net), net_amount: (w.net_amount!=null? w.net_amount: c.net)}; }
 // ===== NEW: Withdrawal APIs =====
 app.post('/api/withdrawals/request', async (req,res)=>{
   try{
@@ -751,16 +831,18 @@ app.post('/api/withdrawals/request', async (req,res)=>{
       return res.status(400).json({error:'Vui lòng cập nhật thông tin ngân hàng trước khi rút'});
     }
     
-    // Create withdrawal
-    const {data, error} = await supabase.from('withdrawals').insert({
-      user_id: userId,
-      amount: amt,
-      bank_name: finalBankName,
-      bank_account: finalBankAccount,
-      account_holder: finalAccountHolder,
-      status: 'pending'
-    }).select().single();
-    
+    // PHI RUT 6%: rut amt thi phi = floor(amt*6%), thuc nhan = amt - phi. Luu fee/net neu DB co cot, neu khong co cot thi van chay (fallback khong co fee cols).
+    const _wf = calcWithdrawFee(amt);
+    let _wdData = null, _wdErr = null;
+    try{
+      const _r = await supabase.from('withdrawals').insert({ user_id: userId, amount: amt, fee: _wf.fee, fee_percent: WITHDRAW_FEE_PERCENT, net_amount: _wf.net, bank_name: finalBankName, bank_account: finalBankAccount, account_holder: finalAccountHolder, status: 'pending' }).select().single();
+      _wdData = _r.data; _wdErr = _r.error;
+      if(_wdErr && /column|fee|net/i.test(_wdErr.message||'')){
+        const _r2 = await supabase.from('withdrawals').insert({ user_id: userId, amount: amt, bank_name: finalBankName, bank_account: finalBankAccount, account_holder: finalAccountHolder, status: 'pending' }).select().single();
+        _wdData = _r2.data; _wdErr = _r2.error;
+      }
+    }catch(e){ _wdErr = e; }
+    const data = _wdData, error = _wdErr;
     if(error) return res.status(500).json({error:error.message});
     
     // Bao Telegram: yeu cau rut tien
@@ -769,13 +851,13 @@ app.post('/api/withdrawals/request', async (req,res)=>{
     // sau khi group migrate sang supergroup, token sai, parse HTML loi) thi tin mat lang.
     // FIX: gui xong moi danh dau da bao. Neu gui lan 1 fail -> KHONG danh dau, de
     // watcher ben duoi (30s) tu gui lai. Neu gui ok -> danh dau de watcher khong gui trung.
-    const withdrawMsg = '💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml(profile.username || '—') + '\n📧 Email: ' + escapeHtml(profile.email || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' xu\n🏦 Ngân hàng: ' + escapeHtml(finalBankName) + ' - STK: ' + escapeHtml(finalBankAccount) + ' (Chủ TK: ' + escapeHtml(finalAccountHolder) + ')\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req));
+    const withdrawMsg = '💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml(profile.username || '—') + '\n📧 Email: ' + escapeHtml(profile.email || '—') + '\n💵 Số tiền: ' + Number(amt).toLocaleString() + ' xu (phi 6% = ' + Number(_wf.fee).toLocaleString() + ' - thuc nhan ' + Number(_wf.net).toLocaleString() + ')' + '\n🏦 Ngân hàng: ' + escapeHtml(finalBankName) + ' - STK: ' + escapeHtml(finalBankAccount) + ' (Chủ TK: ' + escapeHtml(finalAccountHolder) + ')' + '\n🌐 IP: ' + escapeHtml(getClientIp(req)) + '\n🕐 Thời gian: ' + formatVnTime(new Date()) + '\n🔗 Domain: ' + escapeHtml(getDomain(req));
     console.log('[WITHDRAW] Da tao lenh rut id=' + data.id + ' user=' + (profile.username || userId) + ' amount=' + amt + ' -> dang gui Telegram...');
     sendTelegram(withdrawMsg).then((ok)=>{
       if(ok){ notifiedWithdrawals.add(data.id); }
       else{ console.log('[WITHDRAW] Telegram lan 1 fail, watcher se gui lai sau 30s id=' + data.id); }
     }).catch(()=>{});
-    res.json({ok:true, withdrawal:data, message:'Đã tạo lệnh rút tiền, vui lòng chờ admin duyệt'});
+    res.json({ok:true, withdrawal:withWithdrawFee(data), fee: _wf.fee, netAmount: _wf.net, feePercent: WITHDRAW_FEE_PERCENT, message:`Đã tạo lệnh rút tiền ${amt.toLocaleString()} xu (phí 6% = ${_wf.fee.toLocaleString()}, thực nhận ${_wf.net.toLocaleString()}), vui lòng chờ admin duyệt`});
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
@@ -796,7 +878,7 @@ async function watchNewWithdrawals(){
       if(wd.created_at && (Date.now() - new Date(wd.created_at).getTime() > 24*3600*1000)){ notifiedWithdrawals.add(wd.id); continue; }
       let prof = null;
       try{ prof = await getProfileById(wd.user_id); }catch(e){}
-      const msg = '💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml((prof && prof.username) || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n💵 Số tiền: ' + Number(wd.amount || 0).toLocaleString() + ' xu\n🏦 Ngân hàng: ' + escapeHtml(wd.bank_name || '—') + ' - STK: ' + escapeHtml(wd.bank_account || '—') + ' (Chủ TK: ' + escapeHtml(wd.account_holder || '—') + ')\n🕐 Thời gian: ' + formatVnTime(wd.created_at ? new Date(wd.created_at) : new Date());
+      const msg = '💸 <b>YÊU CẦU RÚT TIỀN</b>\n👤 Tên: ' + escapeHtml((prof && prof.username) || '—') + '\n📧 Email: ' + escapeHtml((prof && prof.email) || '—') + '\n💵 Số tiền: ' + Number(wd.amount || 0).toLocaleString() + ' xu (phi 6% = ' + Number(calcWithdrawFee(wd.amount||0).fee).toLocaleString() + ' - thuc nhan ' + Number(calcWithdrawFee(wd.amount||0).net).toLocaleString() + ')' + '\n🏦 Ngân hàng: ' + escapeHtml(wd.bank_name || '—') + ' - STK: ' + escapeHtml(wd.bank_account || '—') + ' (Chủ TK: ' + escapeHtml(wd.account_holder || '—') + ')' + '\n🕐 Thời gian: ' + formatVnTime(wd.created_at ? new Date(wd.created_at) : new Date());
       console.log('[WITHDRAW-WATCHER] Phat hien lenh rut chua bao Telegram id=' + wd.id + ' -> dang gui...');
       const ok = await sendTelegram(msg);
       if(ok){ notifiedWithdrawals.add(wd.id); }
@@ -832,7 +914,7 @@ app.get('/api/withdrawals/my/:userId', async (req,res)=>{
     const {userId} = req.params;
     const {data, error} = await supabase.from('withdrawals').select('*').eq('user_id', userId).order('created_at', {ascending:false});
     if(error) return res.status(500).json({error:error.message});
-    res.json(data || []);
+    res.json((data||[]).map(withWithdrawFee));
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
@@ -876,7 +958,7 @@ app.get('/api/admin/withdrawals', async (req,res)=>{
     if(status) query = query.eq('status', status);
     const {data, error} = await query;
     if(error) return res.status(500).json({error:error.message});
-    res.json(data || []);
+    res.json((data||[]).map(withWithdrawFee));
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
@@ -889,7 +971,7 @@ app.get('/api/admin/withdrawals/:id', async (req,res)=>{
     const {id} = req.params;
     const {data: wd, error} = await supabase.from('withdrawals').select('*, profiles!withdrawals_user_id_fkey(username, email, balance, demo_balance)').eq('id', id).single();
     if(error || !wd) return res.status(404).json({error:'Withdrawal not found'});
-    res.json(wd);
+    res.json(withWithdrawFee(wd));
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
@@ -909,7 +991,8 @@ app.post('/api/admin/withdrawals/:id/approve', async (req,res)=>{
     // KIEM TRA LAI SO DU THUC TE ngay luc admin bam Duyet (user co the da choi thua het sau khi tao lenh)
     if((profile.balance || 0) < wd.amount) return res.status(400).json({error:'INSUFFICIENT_BALANCE', message:`User ${profile.username || ''} chỉ còn ${(profile.balance || 0).toLocaleString()} xu thật, không đủ cho lệnh rút ${wd.amount.toLocaleString()} xu.`, currentBalance: profile.balance || 0, needed: wd.amount, shortfall: wd.amount - (profile.balance || 0), username: profile.username || '', email: profile.email || ''});
     
-    // Deduct real balance
+    // PHI RUT 6%: tru du = so rut goc (wd.amount), admin chuyen khoan = thuc nhan (net). Phi la phan admin giu lai.
+    const _wfAp = calcWithdrawFee(wd.amount);
     const newBalance = (profile.balance || 0) - wd.amount;
     const newTotalWithdrawn = (profile.total_withdrawn || 0) + wd.amount;
     await supabase.from('profiles').update({balance: newBalance, total_withdrawn: newTotalWithdrawn}).eq('id', wd.user_id);
@@ -918,9 +1001,8 @@ app.post('/api/admin/withdrawals/:id/approve', async (req,res)=>{
     const {data, error} = await supabase.from('withdrawals').update({status:'approved', processed_at: new Date().toISOString(), admin_id: adminId, admin_note: note || 'Đã duyệt'}).eq('id', id).select().single();
     if(error) return res.status(500).json({error:error.message});
     
-    await supabase.from('transactions').insert([{user_id: wd.user_id, type:'withdraw', amount: -wd.amount, description: `Rút tiền ${wd.amount} về ${wd.bank_name} ${wd.bank_account}`}]);
-    
-    res.json({ok:true, withdrawal:data});
+    await supabase.from('transactions').insert([{user_id: wd.user_id, type:'withdraw', amount: -wd.amount, description: `Rút tiền ${wd.amount} về ${wd.bank_name} ${wd.bank_account} (phí 6% = ${_wfAp.fee}, thực nhận ${_wfAp.net})`}]);
+    res.json({ok:true, withdrawal:withWithdrawFee(data), fee: _wfAp.fee, netAmount: _wfAp.net, feePercent: WITHDRAW_FEE_PERCENT});
   }catch(e){ res.status(500).json({error:e.message}); }
 });
 
@@ -1416,11 +1498,12 @@ app.get('/api/tickets/generate', (req,res)=>{
 
 app.post('/api/rooms', async (req,res)=>{
   const {hostId, name, password, betAmount, maxPlayers, ticket, isDemo, gameType, gameId, roomId} = req.body;
+  const _clientTicketsCreate = extractTicketsFromClient(req.body);
   const isCaro = (gameType==='caro' || gameId==='caro' || (name&&name.toLowerCase().includes('caro')) || (roomId&&roomId.startsWith('CARO-')));
   const id = roomId || (isCaro ? 'CARO-'+nanoid(6).toUpperCase() : 'LOTO-'+nanoid(6).toUpperCase());
   const fee = isCaro ? 10 : 6;
   // VALIDATE VE: neu client gui ve len luc tao phong ma ve sai luat thi KHONG NHAN, khong tu sinh ve khac thay the.
-  if(!isCaro && ticket && !isValidLotoTicket(ticket)){
+  if(!isCaro && _clientTicketsCreate && _clientTicketsCreate.length===0){
     return res.status(400).json({ok:false, error:'Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số.'});
   }
   // Check if room already exists (for custom roomId)
@@ -1440,8 +1523,9 @@ app.post('/api/rooms', async (req,res)=>{
     const ticketColor = req.body.ticketColor || '#00d2ff';
     const is_demo = !!isDemo;
     if(!isCaro){
-      const finalTicket = ticket || generateLotoTicket();
-      await supabase.from('room_players').insert({room_id:id, user_id:hostId, username: username, ticket: finalTicket, ticket_color: ticketColor, is_bot:false, is_demo});
+      const _list = (_clientTicketsCreate && _clientTicketsCreate.length>0) ? _clientTicketsCreate : [{ticket: generateLotoTicket(), color: ticketColor}];
+      const _packed = packTicketsForDB(_list);
+      await supabase.from('room_players').insert({room_id:id, user_id:hostId, username: username, ticket: _packed.ticket, ticket_color: _packed.ticket_color, is_bot:false, is_demo});
     }else{
       await supabase.from('room_players').insert({room_id:id, user_id:hostId, username: username, ticket: null, ticket_color: ticketColor||'#ff6b35', is_bot:false, is_demo});
       // init modular room for caro
@@ -1465,8 +1549,9 @@ app.post('/api/rooms', async (req,res)=>{
     }
   }catch(e){}
   if(!isCaro){
-    const finalTicket = ticket || generateLotoTicket();
-    await supabase.from('room_players').insert({room_id:id, user_id:hostId, username: username, ticket: finalTicket, ticket_color: ticketColor, is_bot:false, is_demo});
+    const _list2 = (_clientTicketsCreate && _clientTicketsCreate.length>0) ? _clientTicketsCreate : [{ticket: generateLotoTicket(), color: ticketColor}];
+    const _packed2 = packTicketsForDB(_list2);
+    await supabase.from('room_players').insert({room_id:id, user_id:hostId, username: username, ticket: _packed2.ticket, ticket_color: _packed2.ticket_color, is_bot:false, is_demo});
   }else{
     await supabase.from('room_players').insert({room_id:id, user_id:hostId, username: username, ticket: null, ticket_color: ticketColor, is_bot:false, is_demo});
     if(!global.modularRooms) global.modularRooms = new Map();
@@ -1617,9 +1702,9 @@ app.get('/api/rooms', async (req,res)=>{
 app.get('/api/rooms/:roomId/taken-tickets', async (req,res)=>{
   const {roomId} = req.params;
   try{
-    const {data: players, error} = await supabase.from('room_players').select('ticket').eq('room_id', roomId);
+    const {data: players, error} = await supabase.from('room_players').select('ticket, ticket_color').eq('room_id', roomId);
     if(error) return res.status(500).json({error: error.message});
-    const takenTickets = players ? players.map(p=>p.ticket).filter(t=>t) : [];
+    const takenTickets = flattenTakenTickets(players||[]);
     res.json({roomId, takenTickets, count: takenTickets.length});
   }catch(e){
     res.status(500).json({error: e.message});
@@ -1673,11 +1758,13 @@ app.get('/api/users/:userId/active-room', async (req, res) => {
       const { data: room } = await supabase.from('rooms').select('*').eq('id', row.room_id).single();
       if (!room) continue;
       if (room.status === 'finished') continue; // phong da xong thi khong tu dong keo ve (de client tu chon doi van sau / tao phong moi, van giu ve qua my-ticket)
-      return res.json({ ok: true, roomId: room.id, room, ticket: row.ticket, ticketColor: row.ticket_color });
+      const _nt = normalizePlayerTickets({ticket: row.ticket, ticket_color: row.ticket_color});
+      return res.json({ ok: true, roomId: room.id, room, ticket: row.ticket, ticketColor: row.ticket_color, tickets: _nt.map(x=>({ticket:x.ticket, color:x.color})), ticketCount: _nt.length||1 });
     }
     // Chi con phong finished -> tra phong finished gan nhat de client hien "doi van sau" + giu ve cu
     const { data: room } = await supabase.from('rooms').select('*').eq('id', rows[0].room_id).single();
-    return res.json({ ok: true, roomId: rows[0].room_id, room: room || null, ticket: rows[0].ticket, ticketColor: rows[0].ticket_color, isFinished: true });
+    const _nt0 = normalizePlayerTickets({ticket: rows[0].ticket, ticket_color: rows[0].ticket_color});
+    return res.json({ ok: true, roomId: rows[0].room_id, room: room || null, ticket: rows[0].ticket, ticketColor: rows[0].ticket_color, tickets: _nt0.map(x=>({ticket:x.ticket, color:x.color})), ticketCount: _nt0.length||1, isFinished: true });
   } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
@@ -1958,6 +2045,9 @@ async function finalizeForfeitAndKick(roomId, userId, username){
     }
 
     const betAmount = game ? game.roomData?.bet_amount : (roomNow ? roomNow.bet_amount : null);
+    const _forfeitPlayerRow = game && game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===userId) : null;
+    const _forfeitTicketCount = _forfeitPlayerRow ? getTicketCountForPlayer(_forfeitPlayerRow) : 1;
+    const _forfeitTotal = (betAmount||0) * _forfeitTicketCount;
     console.log(`[RECONNECT FINAL] ${roomId} - ${userId} failed ${MAX_RECONNECT_ATTEMPTS} attempts, final forfeit`);
     reconnectingPlayers.delete(getReconnectKey(roomId, userId));
 
@@ -1972,15 +2062,15 @@ async function finalizeForfeitAndKick(roomId, userId, username){
             const playerInGame = game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===userId) : null;
             const isDemo = playerInGame ? playerInGame.is_demo : false;
             if(isDemo){
-              await supabase.from('profiles').update({demo_balance: Math.max(0,(prof.demo_balance||0)-betAmount)}).eq('id', userId); // FIX demo không tính wager
+              await supabase.from('profiles').update({demo_balance: Math.max(0,(prof.demo_balance||0)-_forfeitTotal)}).eq('id', userId);
             } else {
-              if((prof.balance||0) >= betAmount){
-                await supabase.from('profiles').update({balance: prof.balance - betAmount, total_wagered: (prof.total_wagered||0)+betAmount}).eq('id', userId);
+              if((prof.balance||0) >= _forfeitTotal){
+                await supabase.from('profiles').update({balance: prof.balance - _forfeitTotal, total_wagered: (prof.total_wagered||0)+_forfeitTotal}).eq('id', userId);
               }
             }
-            await supabase.from('transactions').insert([{user_id: userId, type:'forfeit', amount: -betAmount, room_id: roomId, description: `Mất kết nối quá ${MAX_RECONNECT_ATTEMPTS} lần - mất cược`}]);
-            game.forfeitedPlayers.push({user_id: userId, username, bet: betAmount, is_demo: isDemo});
-            game.forfeitedAmount += betAmount;
+            await supabase.from('transactions').insert([{user_id: userId, type:'forfeit', amount: -_forfeitTotal, room_id: roomId, description: `Mất kết nối quá ${MAX_RECONNECT_ATTEMPTS} lần - mất cược ${_forfeitTicketCount} vé × ${betAmount}`}]);
+            game.forfeitedPlayers.push({user_id: userId, username, bet: betAmount, betTotal: _forfeitTotal, ticketCount: _forfeitTicketCount, is_demo: isDemo});
+            game.forfeitedAmount += _forfeitTotal;
             io.to(roomId).emit('player-forfeited', {userId, username: username || 'Người chơi', forfeitedAmount: betAmount, totalForfeited: game.forfeitedAmount, isDemo: isDemo, reason:'reconnect_failed'});
           }
         }catch(e){ console.log('final forfeit error', e.message); }
@@ -1989,7 +2079,7 @@ async function finalizeForfeitAndKick(roomId, userId, username){
 
     try{ onWinLimitPlayerLeft(roomId, userId); }catch(e){}
     await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', userId);
-    io.to(roomId).emit('player-left', {userId, username: username || 'Người chơi', roomId, wasPlaying: !!(game && game.roomData && (game.roomData.status==='playing'||game.roomData.status==='counting')), forfeited: betAmount||0, reason:'reconnect_failed'});
+    io.to(roomId).emit('player-left', {userId, username: username || 'Người chơi', roomId, wasPlaying: !!(game && game.roomData && (game.roomData.status==='playing'||game.roomData.status==='counting')), forfeited: _forfeitTotal||0, betPerTicket: betAmount||0, ticketCount: _forfeitTicketCount||1, reason:'reconnect_failed'});
     const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', roomId);
     io.to(roomId).emit('players-update', attachReady(roomId, remainingPlayers||[], roomHosts.get(roomId)));
       // Host mat mang qua han -> chuyen host cho nguoi con lai (neu host la nguoi bi da)
@@ -2086,7 +2176,7 @@ io.on('connection', (socket)=>{
   // FIX 3: Heartbeat tu client (20s) - giu NAT / mobile radio alive, khong broadcast.
   socket.on('heartbeat', (d)=>{ try{ if(d && d.userId) socket.data.userId = d.userId; if(d && d.roomId) socket.data.roomId = d.roomId; }catch(e){} });
 
-  socket.on('join-room', async ({roomId, userId, password, ticket, ticketColor, isDemo, isRejoin})=>{
+  socket.on('join-room', async ({roomId, userId, password, ticket, ticketColor, tickets, isDemo, isRejoin})=>{
     const {data: room} = await supabase.from('rooms').select('*').eq('id',roomId).single();
     if(!room) return socket.emit('error','Phòng không tồn tại');
 
@@ -2129,6 +2219,9 @@ io.on('connection', (socket)=>{
     // - Phong trong (chua ai): mien, nguoi vao dau tien se dinh mode phong.
     if(!isExistingPlayer && !isRejoinAfterDisconnect && !roomId.startsWith('SOLO-')){
       const betToJoin = room.bet_amount || room.bet || 0;
+      const _joinTicketsTmp = extractTicketsFromClient({tickets, ticket, ticketColor});
+      const _joinTicketCount = (_joinTicketsTmp && _joinTicketsTmp.length>0) ? _joinTicketsTmp.length : 1;
+      const _betTotalToJoin = betToJoin * _joinTicketCount;
       if(betToJoin > 0){
         const { data: existingPlayers } = await supabase.from('room_players').select('*').eq('room_id', roomId);
         const roomIsDemoJoin = getRoomIsDemo(existingPlayers, room.host_id || roomHosts.get(roomId));
@@ -2136,14 +2229,14 @@ io.on('connection', (socket)=>{
           const profJoin = await getProfileById(userId);
           const realJoin = profJoin?.balance || 0;
           const demoJoin = profJoin?.demo_balance || 0;
-          if(roomIsDemoJoin === false && realJoin < betToJoin){
-            const msg = `Phòng này chơi tiền thật, cần số dư thật ≥ ${betToJoin.toLocaleString()} xu. Bạn chỉ có ${realJoin.toLocaleString()} xu thật. Nạp thêm hoặc vào phòng demo.`;
-            socket.emit('join-blocked-no-real-balance', { roomId, betAmount: betToJoin, balance: realJoin, demoBalance: demoJoin, message: msg });
+          if(roomIsDemoJoin === false && realJoin < _betTotalToJoin){
+            const msg = _joinTicketCount>1 ? `Phòng này chơi tiền thật, ${ _joinTicketCount} vé × ${betToJoin.toLocaleString()} = ${_betTotalToJoin.toLocaleString()} xu. Bạn chỉ có ${realJoin.toLocaleString()} xu thật. Nạp thêm hoặc vào phòng demo.` : `Phòng này chơi tiền thật, cần số dư thật ≥ ${betToJoin.toLocaleString()} xu. Bạn chỉ có ${realJoin.toLocaleString()} xu thật. Nạp thêm hoặc vào phòng demo.`;
+            socket.emit('join-blocked-no-real-balance', { roomId, betAmount: _betTotalToJoin, betPerTicket: betToJoin, ticketCount: _joinTicketCount, balance: realJoin, demoBalance: demoJoin, message: msg });
             return socket.emit('error', msg);
           }
-          if(roomIsDemoJoin === true && demoJoin < betToJoin){
-            const msg = `Phòng này chơi demo, cần số dư demo ≥ ${betToJoin.toLocaleString()} demo. Bạn chỉ có ${demoJoin.toLocaleString()} demo.`;
-            socket.emit('join-blocked-no-demo-balance', { roomId, betAmount: betToJoin, balance: realJoin, demoBalance: demoJoin, message: msg });
+          if(roomIsDemoJoin === true && demoJoin < _betTotalToJoin){
+            const msg = _joinTicketCount>1 ? `Phòng này chơi demo, ${ _joinTicketCount} vé × ${betToJoin.toLocaleString()} = ${_betTotalToJoin.toLocaleString()} demo. Bạn chỉ có ${demoJoin.toLocaleString()} demo.` : `Phòng này chơi demo, cần số dư demo ≥ ${betToJoin.toLocaleString()} demo. Bạn chỉ có ${demoJoin.toLocaleString()} demo.`;
+            socket.emit('join-blocked-no-demo-balance', { roomId, betAmount: _betTotalToJoin, betPerTicket: betToJoin, ticketCount: _joinTicketCount, balance: realJoin, demoBalance: demoJoin, message: msg });
             return socket.emit('error', msg);
           }
         }
@@ -2170,13 +2263,15 @@ socket.join(roomId);
       return socket.emit('error','Phòng đã đầy ('+maxPlayersAllowed+' người)! Vui lòng chọn phòng khác.');
     }
     if(!existList || existList.length===0){
-      // VALIDATE VE: ve do client gui len luc vao phong phai dung luat, sai luat thi KHONG NHAN, khong tu doi ve.
-      if(ticket && !isValidLotoTicket(ticket)){
+      // VALIDATE VE (MULTI): ve do client gui len luc vao phong phai dung luat, sai luat thi KHONG NHAN, khong tu doi ve.
+      const _joinList = extractTicketsFromClient({tickets, ticket, ticketColor});
+      if(_joinList && _joinList.length===0){
         return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vui lòng chọn vé khác.');
       }
-      const finalTicket = ticket || generateLotoTicket();
+      const _joinPacked = packTicketsForDB((_joinList && _joinList.length>0) ? _joinList : [{ticket: generateLotoTicket(), color: ticketColor || '#00d2ff'}]);
+      const finalTicket = _joinPacked.ticket;
       const username = await getUsernameById(userId);
-      const color = ticketColor || '#'+Math.floor(Math.random()*16777215).toString(16);
+      const color = _joinPacked.ticket_color;
       // FIX: ep is_demo theo mode phong - khong cho lan that/demo, khong tu doi that->demo nhu truoc.
       // Phong that => vao bang that, phong demo => vao bang demo. Phong trong / SOLO / cuoc 0 moi xet theo so du nguoi vao.
       let is_demo = !!isDemo;
@@ -2323,7 +2418,8 @@ socket.join(roomId);
     const joinedPlayer = players.find(p=>p.user_id===userId);
     // FIX: tra rieng ve cu ve cho nguoi vua join - client luu vao localStorage de lan sau văng van gui lai dung ve nay
     if(joinedPlayer && joinedPlayer.ticket){
-      socket.emit('my-ticket', {roomId, ticket: joinedPlayer.ticket, ticketColor: joinedPlayer.ticket_color, userId});
+      const _jt = normalizePlayerTickets(joinedPlayer);
+      socket.emit('my-ticket', {roomId, ticket: joinedPlayer.ticket, ticketColor: joinedPlayer.ticket_color, tickets: _jt.map(x=>({ticket:x.ticket, color:x.color})), ticketCount: _jt.length||1, userId});
     }
     const joinedUsername = joinedPlayer ? (joinedPlayer.username || await getUsernameById(userId) || 'Người chơi') : (await getUsernameById(userId) || 'Người chơi');
     io.to(roomId).emit('player-joined', {userId, username: joinedUsername, roomId});
@@ -2546,9 +2642,10 @@ socket.join(roomId);
   // ===================== END MODULAR GAMES SOCKET =====================
 
 
-  socket.on('create-solo', async ({userId, botCount, betAmount, ticket, ticketColor, isDemo})=>{
-    // VALIDATE VE: ve do client gui len luc tao phong SOLO phai dung luat, sai luat thi KHONG NHAN.
-    if(ticket && !isValidLotoTicket(ticket)){
+  socket.on('create-solo', async ({userId, botCount, betAmount, ticket, ticketColor, tickets, isDemo})=>{
+    // VALIDATE VE (MULTI): ve do client gui len luc tao phong SOLO phai dung luat, sai luat thi KHONG NHAN.
+    const _soloListTmp = extractTicketsFromClient({tickets, ticket, ticketColor});
+    if(_soloListTmp && _soloListTmp.length===0){
       return socket.emit('error','Vé không hợp lệ: mỗi hàng phải có đúng 5 số, mỗi số phải nằm đúng khoảng của cột đó và không trùng số. Vui lòng chọn vé khác.');
     }
     const roomId = 'SOLO-'+nanoid(6).toUpperCase();
@@ -2559,14 +2656,15 @@ socket.join(roomId);
     let is_demo = !!isDemo;
     try{
       const profSolo = await getProfileById(userId);
-      const betSolo = betAmount||0;
+      const betSolo = (betAmount||0) * ((_soloListTmp && _soloListTmp.length>0) ? _soloListTmp.length : 1);
       if(profSolo){
         if((profSolo.balance||0) >= betSolo) is_demo = false;
         else if((profSolo.demo_balance||0) >= betSolo) is_demo = true;
         console.log(`[SOLO BUG1 FIX] user=${userId} real=${profSolo.balance} demo=${profSolo.demo_balance} bet=${betSolo} final is_demo=${is_demo}`);
       }
     }catch(e){}
-    await supabase.from('room_players').insert({room_id:roomId, user_id:userId, username: username, ticket: ticket || generateLotoTicket(), ticket_color: color, is_bot:false, is_demo});
+    const _soloPacked = packTicketsForDB((_soloListTmp && _soloListTmp.length>0) ? _soloListTmp : [{ticket: generateLotoTicket(), color}]);
+    await supabase.from('room_players').insert({room_id:roomId, user_id:userId, username: username, ticket: _soloPacked.ticket, ticket_color: _soloPacked.ticket_color, is_bot:false, is_demo});
     const botColors = ['#ff6b35','#9c27b0','#00bcd4','#e91e63','#4caf50','#ff9800'];
     for(let i=0;i<botCount;i++){
       await supabase.from('room_players').insert({room_id:roomId, is_bot:true, bot_name:`Bot ${i+1}`, ticket: generateLotoTicket(), ticket_color: botColors[i % botColors.length], is_demo:false});
@@ -2650,7 +2748,8 @@ socket.join(roomId);
           for(const p of realPlayersCheck){
             const profStart = await getProfileById(p.user_id);
             const balStart = roomIsDemoStart ? (profStart?.demo_balance || 0) : (profStart?.balance || 0);
-            if(balStart < betStart) lackingStart.push({ userId: p.user_id, username: p.username, balance: balStart, needed: betStart });
+            const _needStart = betStart * getTicketCountForPlayer(p);
+            if(balStart < _needStart) lackingStart.push({ userId: p.user_id, username: p.username, balance: balStart, needed: _needStart, betPerTicket: betStart, ticketCount: getTicketCountForPlayer(p) });
           }
           if(lackingStart.length > 0){
             console.log(`[BLOCKED] ${roomId} start blocked - ${lackingStart.length} players khong du so du`, lackingStart);
@@ -2790,10 +2889,14 @@ socket.join(roomId);
         let winnersFound = [];
         let botWinners = [];
         for(const p of game.players){
-          const winInfo = getWinningRowInfo(p.ticket, game.drawnSet);
-          if(!winInfo) continue;
-          if(p.is_bot) botWinners.push({player: p, winInfo});
-          else winnersFound.push({player: p, winInfo});
+          const _tickets = normalizePlayerTickets(p);
+          for(let _ti=0; _ti<_tickets.length; _ti++){
+            const winInfo = getWinningRowInfo(_tickets[_ti].ticket, game.drawnSet);
+            if(!winInfo) continue;
+            const _entry = {player: p, winInfo, ticketIndex: _ti, ticket: _tickets[_ti].ticket, ticketColor: _tickets[_ti].color};
+            if(p.is_bot) botWinners.push(_entry);
+            else winnersFound.push(_entry);
+          }
         }
         // ==== WIN-LIMIT AM THAM: loc nguoi da win 3 van lien tuc ra khoi danh sach xet win ====
         // Khong emit gi them, khong toast. Nguoi bi chan van quay binh thuong, chi la neu ve ho du win
@@ -2861,13 +2964,24 @@ socket.join(roomId);
               clearInterval(checkWinSync);
               if(game.timeout) clearTimeout(game.timeout);
               const bet = roomData.bet_amount;
-              // Hòa: hoàn tiền cho người thật (không thu phí, không thắng thua)
-              console.log(`[DRAW REFUND] ${roomId} - Refunding ${bet} to ${winnersFound.length} real players`);
-              for(const {player: p} of winnersFound){
-                // Không trừ không cộng, chỉ ghi log transaction hòa
-                const prof = await getProfileById(p.user_id);
+              // Hòa SOLO + MULTI-VE: ve thang thi hoa (hoan), ve thua thi van mat bet. VD: 2 ve, 1 ve thang hoa + 1 ve thua -> mat 1x bet.
+              console.log(`[DRAW REFUND] ${roomId} - Refunding ${bet} to ${winnersFound.length} winning tickets`);
+              const _tieByUser = {};
+              for(const _w of winnersFound){ if(!_tieByUser[_w.player.user_id]) _tieByUser[_w.player.user_id]={player:_w.player, winCount:0}; _tieByUser[_w.player.user_id].winCount++; }
+              for(const _uid of Object.keys(_tieByUser)){
+                const _tp = _tieByUser[_uid];
+                const _totalTicketsTie = getTicketCountForPlayer(_tp.player);
+                const _loseCountTie = Math.max(_totalTicketsTie - _tp.winCount, 0);
+                const prof = await getProfileById(_tp.player.user_id);
                 if(prof){
-                  await supabase.from('transactions').insert([{user_id: p.user_id, type:'draw_refund', amount: 0, room_id: roomId, description: `Hòa với bot số ${num} - hoàn cược ${bet}`}]);
+                  if(_loseCountTie>0){
+                    const _loseAmt = _loseCountTie * bet;
+                    if(_tp.player.is_demo) await supabase.from('profiles').update({demo_balance: Math.max(0,(prof.demo_balance||0)-_loseAmt)}).eq('id', _tp.player.user_id);
+                    else await supabase.from('profiles').update({balance: (prof.balance||0)-_loseAmt, total_wagered: (prof.total_wagered||0)+_loseAmt}).eq('id', _tp.player.user_id);
+                    await supabase.from('transactions').insert([{user_id: _tp.player.user_id, type:'lose', amount: -_loseAmt, room_id: roomId, description: `Hòa với bot số ${num} - ${_loseCountTie} vé thua mất ${_loseAmt}, ${_tp.winCount} vé hòa hoàn cược`}]);
+                  } else {
+                    await supabase.from('transactions').insert([{user_id: _tp.player.user_id, type:'draw_refund', amount: 0, room_id: roomId, description: `Hòa với bot số ${num} - hoàn cược ${bet} x ${_tp.winCount} vé`}]);
+                  }
                 }
               }
               await supabase.from('rooms').update({status:'finished', winner_id: null}).eq('id',roomId);
@@ -2919,7 +3033,7 @@ socket.join(roomId);
             roomId,
             winningNumber: num,
             winnerId: winnersFound[0].player.user_id,
-            winners: winnersFound.map(w=>({user_id:w.player.user_id, username:w.player.username})),
+            winners: winnersFound.map(w=>({user_id:w.player.user_id, username:w.player.username, ticketIndex:w.ticketIndex})),
             drawIndex: game.drawn.length - 1,
             message: winnersFound.length>1 ? `Có ${winnersFound.length} người cùng thắng với số ${num}, chờ tất cả máy quay xong...` : `Có người thắng với số ${num}, chờ tất cả máy quay xong...`
           });
@@ -2962,71 +3076,73 @@ socket.join(roomId);
               
               const bet = roomData.bet_amount;
               const feePercent = roomData.fee_percent;
-              const originalCount = game.originalPlayers ? game.originalPlayers.length : game.players.filter(pl=>!pl.is_bot).length;
-              const forfeitedCount = game.forfeitedPlayers ? game.forfeitedPlayers.length : 0;
-              const totalPlayersForPot = Math.max(game.players.filter(pl=>!pl.is_bot).length + forfeitedCount, originalCount);
-              const totalPot = totalPlayersForPot * bet;
-              // FIX X2: chỉ tính tiền người THUA, không tính tiền người thắng
-              const losersCountMulti = Math.max(totalPlayersForPot - winnersFound.length, 0);
+              // MULTI-VE: pot tinh theo TONG SO VE, khong phai so nguoi. VD: phong 5000, A 2 ve + B 1 ve = 3 ve = 15000 pot.
+              // Ve nao win tinh win, ve nao thua tinh thua - ke ca 1 nguoi co ca ve win lan ve thua.
+              const _forfeitedTickets = (game.forfeitedPlayers||[]).reduce((s,fp)=> s + (fp.ticketCount||1), 0);
+              const _activeTickets = getTotalTicketsForPlayers(game.players.filter(pl=>!pl.is_bot));
+              const _origTickets = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers.filter(pl=>!pl.is_bot)) : _activeTickets;
+              const totalTicketsForPot = Math.max(_activeTickets + _forfeitedTickets, _origTickets);
+              const totalPlayersForPot = totalTicketsForPot; // giu ten cu cho log / emit, nhung gia tri la so VE
+              const totalPot = totalTicketsForPot * bet;
+              const winningTicketCount = winnersFound.length;
+              const losersCountMulti = Math.max(totalTicketsForPot - winningTicketCount, 0);
               const losersPotMulti = losersCountMulti * bet;
               const fee = Math.floor(losersPotMulti * feePercent / 100);
               const netPot = losersPotMulti - fee;
-              // CHIA ĐỀU tiền thua (sau phí) cho người thắng
-              const share = winnersFound.length > 0 ? Math.floor(netPot / winnersFound.length) : 0;
-              let remainder = netPot - share * winnersFound.length;
+              // CHIA DEU tien thua (sau phi) cho tung VE thang (khong phai tung nguoi). 1 nguoi thang 2 ve -> nhan 2 phan.
+              const share = winningTicketCount > 0 ? Math.floor(netPot / winningTicketCount) : 0;
+              let remainder = netPot - share * winningTicketCount;
+              // Map: userId -> {winTicketCount, winAmount, loseTicketCount}
+              const _winByUser = {};
+              winnersFound.forEach((w, idx)=>{ const uid=w.player.user_id; if(!_winByUser[uid]) _winByUser[uid]={player:w.player, winCount:0, winAmount:0}; _winByUser[uid].winCount++; _winByUser[uid].winAmount += share + (idx===0 ? remainder : 0); });
+              const _loseByUser = {};
+              for(const pl of game.players){ if(pl.is_bot) continue; const _tot=getTicketCountForPlayer(pl); const _w=_winByUser[pl.user_id]?.winCount||0; _loseByUser[pl.user_id]={player:pl, loseCount: Math.max(_tot-_w,0)}; }
 
               console.log(`[POT SPLIT FIXED X2] ${roomId} - totalPot=${totalPot} losersCount=${losersCountMulti} losersPot=${losersPotMulti} fee=${fee} net=${netPot} winners=${winnersFound.length} share=${share} remainder=${remainder} (ĐÚNG: 2 người 2k phí 6% => 1880)`);
 
-              // Trừ tiền những người thua (không phải winner)
+              // Tru tien cho tung VE THUA (ke ca ve thua cua nguoi co ve thang). VD: 5000, 2 ve thua ca 2 -> mat 10000.
               for(const pl of game.players){
                 if(pl.is_bot) continue;
-                if(winnersFound.some(w=>w.player.id===pl.id || w.player.user_id===pl.user_id)) continue;
                 const alreadyForfeited = game.forfeitedPlayers && game.forfeitedPlayers.some(fp => fp.user_id === pl.user_id);
                 if(alreadyForfeited) continue;
+                const _loseCnt = (_loseByUser[pl.user_id]||{loseCount:0}).loseCount;
+                if(_loseCnt<=0) continue;
+                const _loseAmt = _loseCnt * bet;
                 const prof = await getProfileById(pl.user_id);
                 if(!prof) continue;
                 const isDemoPlayer = pl.is_demo;
                 if(isDemoPlayer){
-                  const newDemo = Math.max(0, (prof.demo_balance || 0) - bet);
-                  await supabase.from('profiles').update({
-                    demo_balance: newDemo
-                  }).eq('id', pl.user_id); // FIX demo không tính wager
-                  await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose_demo', amount: -bet, room_id:roomId, description: `Thua ${bet} demo - chia pot cho ${winnersFound.length} người thắng`}]);
+                  const newDemo = Math.max(0, (prof.demo_balance || 0) - _loseAmt);
+                  await supabase.from('profiles').update({ demo_balance: newDemo }).eq('id', pl.user_id);
+                  await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose_demo', amount: -_loseAmt, room_id:roomId, description: `Thua ${_loseAmt} demo (${_loseCnt} vé x ${bet}) - chia pot cho ${winningTicketCount} vé thắng`}]);
                 } else {
-                  const newBal = (prof.balance || 0) - bet;
-                  await supabase.from('profiles').update({
-                    balance: newBal,
-                    total_wagered: (prof.total_wagered || 0) + bet
-                  }).eq('id', pl.user_id);
-                  await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose', amount: -bet, room_id:roomId, description: `Thua ${bet} - chia pot cho ${winnersFound.length} người thắng`}]);
+                  const newBal = (prof.balance || 0) - _loseAmt;
+                  await supabase.from('profiles').update({ balance: newBal, total_wagered: (prof.total_wagered || 0) + _loseAmt }).eq('id', pl.user_id);
+                  await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose', amount: -_loseAmt, room_id:roomId, description: `Thua ${_loseAmt} (${_loseCnt} vé x ${bet}) - chia pot cho ${winningTicketCount} vé thắng`}]);
                 }
               }
 
-              // Cộng tiền cho từng người thắng (chia đều)
-              for(let i=0;i<winnersFound.length;i++){
-                const {player: p} = winnersFound[i];
-                const amount = share + (i===0 ? remainder : 0);
+              // Cong tien cho tung nguoi thang, gop theo so VE thang cua ho (2 ve thang -> 2 phan).
+              for(const _uid of Object.keys(_winByUser)){
+                const _entry = _winByUser[_uid];
+                const p = _entry.player;
+                const amount = _entry.winAmount;
                 const winnerProf = await getProfileById(p.user_id);
                 if(winnerProf){
                   const isDemoWinner = p.is_demo;
                   if(isDemoWinner){
                     const newDemo = (winnerProf.demo_balance || 0) + amount;
-                    await supabase.from('profiles').update({
-                      demo_balance: newDemo
-                    }).eq('id', p.user_id); // FIX demo không tính wager
-                    await supabase.from('transactions').insert([{user_id: p.user_id, type:'win_demo', amount: amount, room_id:roomId, description: `Thắng ${amount} demo - chia đều ${winnersFound.length} người cùng thắng số ${num}`}]);
+                    await supabase.from('profiles').update({ demo_balance: newDemo }).eq('id', p.user_id);
+                    await supabase.from('transactions').insert([{user_id: p.user_id, type:'win_demo', amount: amount, room_id:roomId, description: `Thắng ${amount} demo - ${_entry.winCount} vé thắng x ${share} (chia đều ${winningTicketCount} vé cùng thắng số ${num})`}]);
                   } else {
-                    await supabase.from('profiles').update({
-                      balance: (winnerProf.balance || 0) + amount,
-                      total_wagered: (winnerProf.total_wagered || 0) + bet
-                    }).eq('id', p.user_id);
-                    await supabase.from('transactions').insert([{user_id: p.user_id, type:'win', amount: amount, room_id:roomId, description: `Thắng ${amount} - chia đều ${winnersFound.length} người cùng thắng số ${num}`}]);
+                    await supabase.from('profiles').update({ balance: (winnerProf.balance || 0) + amount, total_wagered: (winnerProf.total_wagered || 0) + bet * _entry.winCount }).eq('id', p.user_id);
+                    await supabase.from('transactions').insert([{user_id: p.user_id, type:'win', amount: amount, room_id:roomId, description: `Thắng ${amount} - ${_entry.winCount} vé thắng x ${share} (chia đều ${winningTicketCount} vé cùng thắng số ${num})`}]);
                   }
                 }
               }
 
               // WIN-LIMIT AM THAM: cap nhat streak / blocked sau khi da chia pot xong, khong emit gi them
-              try{ applyBingoWinToLimit(roomId, winnersFound.map(w=>w.player.user_id), (game.players||[]).filter(p=>!p.is_bot).map(p=>p.user_id)); }catch(e){ console.log('[WIN-LIMIT] apply error', e.message); }
+              try{ applyBingoWinToLimit(roomId, [...new Set(winnersFound.map(w=>w.player.user_id))], (game.players||[]).filter(p=>!p.is_bot).map(p=>p.user_id)); }catch(e){ console.log('[WIN-LIMIT] apply error', e.message); }
               await supabase.from('rooms').update({status:'finished', winner_id: winnersFound[0].player.user_id || null}).eq('id',roomId);
               
               activeGames.delete(roomId);
@@ -3035,7 +3151,8 @@ socket.join(roomId);
               broadcastPlayersWithReady(roomId);
               
               io.to(roomId).emit('game-won', {
-                winners: winnersFound.map(w=>w.player),
+                winners: winnersFound.map(w=>({...w.player, ticketIndex: w.ticketIndex, ticket: w.ticket, ticketColor: w.ticketColor, winInfo: w.winInfo})),
+                winnersByTicket: winnersFound.map(w=>({user_id:w.player.user_id, username:w.player.username, ticketIndex:w.ticketIndex, winInfo:w.winInfo})),
                 winner: winnersFound[0].player,
                 number: num, 
                 drawn: [...game.drawn], 
@@ -3043,14 +3160,17 @@ socket.join(roomId);
                 winningNumbers: winnersFound[0].winInfo.numbers, 
                 winAmount: share, 
                 share,
+                sharePerTicket: share,
                 fee, 
                 totalPot, 
+                totalTickets: totalTicketsForPot,
                 netPot,
                 reason:'bingo', 
                 forfeitedAmount: game.forfeitedAmount || 0, 
                 isDemoWin: winnersFound[0].player.is_demo,
                 finalSpinCompleted: true,
-                winnersCount: winnersFound.length
+                winnersCount: winnersFound.length,
+                winningTicketCount: winningTicketCount
               });
 
               io.to(roomId).emit('game-finished-can-restart', {
@@ -3137,12 +3257,13 @@ socket.join(roomId);
               
               const bet = roomData.bet_amount;
               const feePercent = roomData.fee_percent;
-              const originalCount = game.originalPlayers ? game.originalPlayers.length : game.players.filter(pl=>!pl.is_bot).length;
-              const forfeitedCount = game.forfeitedPlayers ? game.forfeitedPlayers.length : 0;
-              const totalPlayersForPot = Math.max(game.players.filter(pl=>!pl.is_bot).length + forfeitedCount, originalCount);
+              // BOT WIN + MULTI-VE: moi ve that deu thua, tru theo so ve. VD: A 2 ve + B 1 ve, bot thang -> A mat 2x bet, B mat 1x bet.
+              const _forfeitedTicketsBot = (game.forfeitedPlayers||[]).reduce((s,fp)=> s + (fp.ticketCount||1), 0);
+              const _activeTicketsBot = getTotalTicketsForPlayers(game.players.filter(pl=>!pl.is_bot));
+              const _origTicketsBot = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers.filter(pl=>!pl.is_bot)) : _activeTicketsBot;
+              const totalPlayersForPot = Math.max(_activeTicketsBot + _forfeitedTicketsBot, _origTicketsBot);
               const totalPot = totalPlayersForPot * bet;
-              // FIX X2: win chỉ = tiền người thua trừ phí, không phải cả pot
-              const losersCountSingle = Math.max(totalPlayersForPot - 1, 0);
+              const losersCountSingle = Math.max(totalPlayersForPot - 0, 0);
               const losersPotSingle = losersCountSingle * bet;
               const fee = Math.floor(losersPotSingle * feePercent / 100);
               const winAmount = losersPotSingle - fee;
@@ -3157,22 +3278,19 @@ socket.join(roomId);
                   if(pl.is_bot) continue;
                   const alreadyForfeited = game.forfeitedPlayers && game.forfeitedPlayers.some(fp => fp.user_id === pl.user_id);
                   if(alreadyForfeited) continue;
+                  const _cntBot = getTicketCountForPlayer(pl);
+                  const _amtBot = _cntBot * bet;
                   const prof = await getProfileById(pl.user_id);
                   if(!prof) continue;
                   const isDemoPlayer = pl.is_demo;
                   if(isDemoPlayer){
-                    const newDemo = Math.max(0, (prof.demo_balance || 0) - bet);
-                    await supabase.from('profiles').update({
-                      demo_balance: newDemo
-                    }).eq('id', pl.user_id);
-                    await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose_demo', amount: -bet, room_id:roomId, description: `Thua ${bet} demo - bot ${p.bot_name} thắng`}]); // FIX demo không tính wager
+                    const newDemo = Math.max(0, (prof.demo_balance || 0) - _amtBot);
+                    await supabase.from('profiles').update({ demo_balance: newDemo }).eq('id', pl.user_id);
+                    await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose_demo', amount: -_amtBot, room_id:roomId, description: `Thua ${_amtBot} demo (${_cntBot} vé x ${bet}) - bot ${p.bot_name} thắng`}]);
                   } else {
-                    const newBal = (prof.balance || 0) - bet;
-                    await supabase.from('profiles').update({
-                      balance: newBal,
-                      total_wagered: (prof.total_wagered || 0) + bet
-                    }).eq('id', pl.user_id);
-                    await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose', amount: -bet, room_id:roomId, description: `Thua ${bet} - bot ${p.bot_name} thắng`}]);
+                    const newBal = (prof.balance || 0) - _amtBot;
+                    await supabase.from('profiles').update({ balance: newBal, total_wagered: (prof.total_wagered || 0) + _amtBot }).eq('id', pl.user_id);
+                    await supabase.from('transactions').insert([{user_id: pl.user_id, type:'lose', amount: -_amtBot, room_id:roomId, description: `Thua ${_amtBot} (${_cntBot} vé x ${bet}) - bot ${p.bot_name} thắng`}]);
                   }
                 }
                 // Bot thắng thì pot thuộc về nhà (hoặc không ai), chỉ tính fee
@@ -3281,7 +3399,7 @@ socket.join(roomId);
                 winningNumbers: winInfo.numbers, 
                 winAmount, 
                 fee, 
-                totalPot, 
+                totalPot, totalTickets: totalPlayersForPot, 
                 reason:'bingo', 
                 forfeitedAmount: game.forfeitedAmount || 0, 
                 isDemoWin: p.is_demo,
@@ -4113,7 +4231,10 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
           if(!game.forfeitedAmount) game.forfeitedAmount = 0;
           const alreadyForfeited = game.forfeitedPlayers.some(p => p.user_id === leavingUserId);
           if(!alreadyForfeited){
-            console.log(`Player ${leavingUserId} left during game ${leavingRoomId}, deducting ${betAmount}`);
+            const _leaveRow = game.originalPlayers ? game.originalPlayers.find(pl=>pl.user_id===leavingUserId) : null;
+            const _leaveTicketCount = _leaveRow ? getTicketCountForPlayer(_leaveRow) : 1;
+            const _leaveTotal = (betAmount||0) * _leaveTicketCount;
+            console.log(`Player ${leavingUserId} left during game ${leavingRoomId}, deducting ${_leaveTotal} (${_leaveTicketCount} ve x ${betAmount})`);
             try{
               const prof = await getProfileById(leavingUserId);
               if(prof){
@@ -4121,28 +4242,22 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
                 const isDemo = playerInGame ? playerInGame.is_demo : false;
                 
                 if(isDemo){
-                  const newDemo = Math.max(0, (prof.demo_balance || 0) - betAmount);
-                  await supabase.from('profiles').update({
-                    demo_balance: newDemo
-                  }).eq('id', leavingUserId); // FIX demo không tính wager
-                  await supabase.from('transactions').insert([{user_id: leavingUserId, type:'forfeit_demo', amount: -betAmount, room_id: leavingRoomId, description: `Rời phòng khi đang quay - mất ${betAmount} demo`}]);
+                  const newDemo = Math.max(0, (prof.demo_balance || 0) - _leaveTotal);
+                  await supabase.from('profiles').update({ demo_balance: newDemo }).eq('id', leavingUserId);
+                  await supabase.from('transactions').insert([{user_id: leavingUserId, type:'forfeit_demo', amount: -_leaveTotal, room_id: leavingRoomId, description: `Rời phòng khi đang quay - mất ${_leaveTotal} demo (${_leaveTicketCount} vé)`}]);
                 } else {
-                  if((prof.balance || 0) >= betAmount){
-                    await supabase.from('profiles').update({
-                      balance: prof.balance - betAmount,
-                      total_wagered: (prof.total_wagered || 0) + betAmount
-                    }).eq('id', leavingUserId);
-                    await supabase.from('transactions').insert([{user_id: leavingUserId, type:'forfeit', amount: -betAmount, room_id: leavingRoomId, description: `Rời phòng khi đang quay - mất cược ${betAmount}`}]);
+                  if((prof.balance || 0) >= _leaveTotal){
+                    await supabase.from('profiles').update({ balance: prof.balance - _leaveTotal, total_wagered: (prof.total_wagered || 0) + _leaveTotal }).eq('id', leavingUserId);
+                    await supabase.from('transactions').insert([{user_id: leavingUserId, type:'forfeit', amount: -_leaveTotal, room_id: leavingRoomId, description: `Rời phòng khi đang quay - mất cược ${_leaveTotal} (${_leaveTicketCount} vé)`}]);
                   }
                 }
-                
-                game.forfeitedPlayers.push({user_id: leavingUserId, username: leavingUsername, bet: betAmount, is_demo: isDemo});
-                game.forfeitedAmount += betAmount;
+                game.forfeitedPlayers.push({user_id: leavingUserId, username: leavingUsername, bet: betAmount, betTotal: _leaveTotal, ticketCount: _leaveTicketCount, is_demo: isDemo});
+                game.forfeitedAmount += _leaveTotal;
                 
                 io.to(leavingRoomId).emit('player-forfeited', {
                   userId: leavingUserId, 
                   username: leavingUsername || 'Người chơi',
-                  forfeitedAmount: betAmount,
+                  forfeitedAmount: _leaveTotal, betPerTicket: betAmount, ticketCount: _leaveTicketCount,
                   totalForfeited: game.forfeitedAmount,
                   isDemo: isDemo,
                   message: `${leavingUsername || 'Người chơi'} đã rời phòng khi đang quay, mất ${betAmount.toLocaleString()} xu ${isDemo ? '(demo)' : ''} vào pot!`
@@ -4158,7 +4273,7 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
         if(roomReadyStates.has(leavingRoomId)) roomReadyStates.get(leavingRoomId).delete(leavingUserId);
         // WIN-LIMIT AM THAM: nguoi roi thi khong can doi ho win nua, tranh ket chan
         try{ onWinLimitPlayerLeft(leavingRoomId, leavingUserId); }catch(e){}
-        io.to(leavingRoomId).emit('player-left', {userId: leavingUserId, username: leavingUsername || 'Người chơi', roomId: leavingRoomId, wasPlaying: !!isPlaying, forfeited: isPlaying ? betAmount : 0});
+        io.to(leavingRoomId).emit('player-left', {userId: leavingUserId, username: leavingUsername || 'Người chơi', roomId: leavingRoomId, wasPlaying: !!isPlaying, forfeited: isPlaying ? _leaveTotal : 0, betPerTicket: betAmount, ticketCount: _leaveTicketCount});
         io.to(leavingRoomId).emit('ticket-ready-update', { roomId: leavingRoomId, userId: leavingUserId, username: leavingUsername || 'Người chơi', isReady: false, showBadge: false });
         const {data: remainingPlayers} = await supabase.from('room_players').select('*').eq('room_id', leavingRoomId);
         const { data: roomRowForLeave } = await supabase.from('rooms').select('host_id').eq('id', leavingRoomId).single();
@@ -4247,10 +4362,12 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
             activeGames.delete(leavingRoomId);
             const bet = game.roomData.bet_amount;
             const feePercent = game.roomData.fee_percent;
-            const originalCount = game.originalPlayers ? game.originalPlayers.length : (remainingPlayers.length + 1 + (game.forfeitedPlayers ? game.forfeitedPlayers.length : 0));
-            const totalPot = originalCount * bet;
-            // FIX X2 last man: chỉ nhận tiền người đã rời phòng (thua)
-            const losersCountLast = Math.max(originalCount - 1, 0);
+            const _origRealLast = game.originalPlayers ? game.originalPlayers.filter(x=>!x.is_bot) : [];
+            const _totalTicketsLast = _origRealLast.length>0 ? getTotalTicketsForPlayers(_origRealLast) : (remainingPlayers.length + 1 + (game.forfeitedPlayers ? game.forfeitedPlayers.length : 0));
+            const originalCount = _totalTicketsLast;
+            const totalPot = _totalTicketsLast * bet;
+            const _winnerTicketsLast = stillInRoom[0] ? getTicketCountForPlayer(stillInRoom[0]) : 1;
+            const losersCountLast = Math.max(_totalTicketsLast - _winnerTicketsLast, 0);
             const losersPotLast = losersCountLast * bet;
             const fee = Math.floor(losersPotLast * feePercent / 100);
             const winAmount = losersPotLast - fee;
@@ -4265,9 +4382,10 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
                     if(prof){
                       const demoBal = prof.demo_balance || 0;
                       if(demoBal > 0){
-                        const deduct = Math.min(demoBal, bet);
-                        await supabase.from('profiles').update({demo_balance: Math.max(0, demoBal-deduct)}).eq('id',pl.user_id); // FIX demo không tính wager
-                        await supabase.from('transactions').insert([{user_id: pl.user_id, type:'forfeit_demo', amount: -deduct, room_id: leavingRoomId, description: 'Thua demo (thua người chơi demo - last man)'}]);
+                        const _cntLM = getTicketCountForPlayer(pl);
+                        const deduct = Math.min(demoBal, bet * _cntLM);
+                        await supabase.from('profiles').update({demo_balance: Math.max(0, demoBal-deduct)}).eq('id',pl.user_id);
+                        await supabase.from('transactions').insert([{user_id: pl.user_id, type:'forfeit_demo', amount: -deduct, room_id: leavingRoomId, description: `Thua demo (${_cntLM} vé - last man)`}]);
                       } else {
                         // FIX: không trừ và không tính wager khi winner demo và loser không có demo
                       }
@@ -4282,12 +4400,14 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
                   if(!alreadyDeducted){
                     const prof = await getProfileById(pl.user_id);
                     if(prof){
+                      const _cntLM2 = getTicketCountForPlayer(pl);
+                      const _amtLM2 = _cntLM2 * bet;
                       if(pl.is_demo){
-                        await supabase.from('profiles').update({demo_balance: Math.max(0, (prof.demo_balance||0)-bet)}).eq('id',pl.user_id); // FIX demo không tính wager
+                        await supabase.from('profiles').update({demo_balance: Math.max(0, (prof.demo_balance||0)-_amtLM2)}).eq('id',pl.user_id);
                       } else {
-                        await supabase.from('profiles').update({balance: (prof.balance||0)-bet, total_wagered: (prof.total_wagered||0)+bet}).eq('id',pl.user_id);
+                        await supabase.from('profiles').update({balance: (prof.balance||0)-_amtLM2, total_wagered: (prof.total_wagered||0)+_amtLM2}).eq('id',pl.user_id);
                       }
-                      await supabase.from('transactions').insert([{user_id: pl.user_id, type:'forfeit', amount: -bet, room_id: leavingRoomId}]);
+                      await supabase.from('transactions').insert([{user_id: pl.user_id, type:'forfeit', amount: -_amtLM2, room_id: leavingRoomId, description: `Thua ${_amtLM2} (${_cntLM2} vé - last man)`}]);
                     }
                   }
                 }
@@ -4299,7 +4419,7 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
                 await supabase.from('profiles').update({demo_balance: (winnerProf.demo_balance||0)+winAmount}).eq('id',winner.user_id); // FIX demo không tính wager
                 await supabase.from('transactions').insert([{user_id: winner.user_id, type:'win_demo', amount: winAmount, room_id:leavingRoomId, description: 'Thắng demo last man - người thua chỉ mất demo nếu có'}]);
               } else {
-                await supabase.from('profiles').update({balance: (winnerProf.balance||0)+winAmount, total_wagered: (winnerProf.total_wagered||0)+bet}).eq('id',winner.user_id);
+                await supabase.from('profiles').update({balance: (winnerProf.balance||0)+winAmount, total_wagered: (winnerProf.total_wagered||0)+bet*_winnerTicketsLast}).eq('id',winner.user_id);
                 await supabase.from('transactions').insert([{user_id: winner.user_id, type:'win', amount: winAmount, room_id:leavingRoomId}]);
               }
             }
@@ -4308,7 +4428,7 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
             io.to(leavingRoomId).emit('game-won', {winner: winner, winAmount, fee, totalPot, reason:'last_man_standing', leftCount: originalCount -1, forfeitedAmount: game.forfeitedAmount || 0});
             io.to(leavingRoomId).emit('toast', {message: `Người chơi cuối cùng ${winner.username || 'Bạn'} thắng ${winAmount.toLocaleString()} xu vì mọi người đã rời phòng!`, type:'success'});
           } else if(isPlaying && stillInRoom.length > 1){
-            const originalCount = game.originalPlayers ? game.originalPlayers.length : (remainingPlayers.length + (game.forfeitedPlayers ? game.forfeitedPlayers.length : 0) + 1);
+            const originalCount = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers.filter(x=>!x.is_bot)) : (remainingPlayers.length + (game.forfeitedPlayers ? game.forfeitedPlayers.length : 0) + 1);
             const totalPot = originalCount * betAmount;
             io.to(leavingRoomId).emit('pot-updated', {totalPot, forfeitedAmount: game.forfeitedAmount || 0, remainingCount: stillInRoom.length});
           }

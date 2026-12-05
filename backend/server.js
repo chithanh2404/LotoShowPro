@@ -2262,7 +2262,7 @@ const pendingFriendRequests = new Map(); // key: toUserId_fromUserId -> request 
 // - Khi 1 nguoi win 3 van LIEN TUC (thua 1 van la reset streak), ho bi chan am tham:
 //   van sau neu ve cua ho du dieu kien win thi server bo qua, coi nhu chua win, game tiep tuc quay
 //   de nhuong cho nguoi khac. Ho van choi, van mat cuoc nhu nguoi thua neu co nguoi khac win van do.
-// - Nguoi bi chan chi duoc reset khi tat ca nguoi con lai trong phong TAI LUC BI CHAN (khong tinh nguoi moi vao sau)
+// - Nguoi bi chan chi duoc reset khi co 1 nguoi win (mo lai ngay). Trong van bi chan, server NE so cho du hang cua ho thay vi chan win
 //   deu da win it nhat 1 van. Nguoi roi phong thi tu dong bi xoa khoi danh sach cho, tranh ket.
 // - Phong SOLO- mien (chi 1 nguoi that, khong co ai de nhuong).
 // - Bot win / hoa SOLO khong tinh la win cua nguoi that. Last-man-standing giu nguyen, khong tinh vao streak.
@@ -2282,6 +2282,7 @@ function applyBingoWinToLimit(roomId, winnerIds, allRealIds){
   if(!roomId || String(roomId).startsWith('SOLO-')) return;
   if(!winnerIds || winnerIds.length===0) return;
   const st = getWinLimitState(roomId);
+  const _prevBlocked = Array.from(st.blocked.keys()); // chan tu truoc van nay - se duoc mo ngay khi co 1 nguoi win
   const winnerSet = new Set(winnerIds);
   const realList = Array.from(new Set((allRealIds||[]).filter(Boolean)));
   for(const uid of realList){ if(!winnerSet.has(uid)) st.streaks.set(uid, 0); }
@@ -2302,8 +2303,105 @@ function applyBingoWinToLimit(roomId, winnerIds, allRealIds){
     const waitingFor = new Set();
     for(const other of realList){ if(other===uid) continue; if(st.wonInCycle.has(other)) continue; waitingFor.add(other); }
     if(waitingFor.size===0){ st.streaks.set(uid, 0); continue; }
-    st.blocked.set(uid, { waitingFor });
+    st.blocked.set(uid, { waitingFor, skipped: 0 });
+    console.log(`[WIN-LIMIT BLOCK] ${roomId} - ${uid} blocked after ${streak} consecutive wins, waitingFor=[${Array.from(waitingFor).join(',')}]`);
   }
+  // WIN-LIMIT NE-SO: co 1 nguoi win -> mo lai ngay cho nguoi bi chan TU TRUOC van nay.
+  // Nguoi vua bi chan boi chinh van nay (streak vua dat 3) thi GIU NGUYEN de ap dung van sau.
+  for(const _pb of _prevBlocked){
+    if(st.blocked.has(_pb)){
+      st.blocked.delete(_pb);
+      st.streaks.set(_pb, 0);
+      console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${_pb} released, 1 player won this game`);
+    }
+  }
+  if(st.blocked.size===0) st.wonInCycle.clear();
+}
+// WIN-LIMIT: ghi nhan 1 van bi skip (ve du win nhung bi chan, co nguoi khac win thay).
+// Sau 2 van bi skip thi tu dong giai chan - tranh ket vinh vien khi doi thu khong bao gio win.
+// Chi goi sau khi da chia pot xong (van da co nguoi win hop le). Khong emit, khong toast.
+function noteWinLimitSkipped(roomId, userIds){
+  if(!roomId || !userIds || userIds.length===0) return;
+  const st = roomWinLimit.get(roomId);
+  if(!st) return;
+  for(const uid of userIds){
+    const info = st.blocked.get(uid);
+    if(!info) continue;
+    info.skipped = (info.skipped||0)+1;
+    console.log(`[WIN-LIMIT SKIP] ${roomId} - ${uid} win skipped (${info.skipped}/2), still waitingFor=[${Array.from(info.waitingFor).join(',')}]`);
+    if(info.skipped>=2){
+      st.blocked.delete(uid);
+      st.streaks.set(uid, 0);
+      console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${uid} released after 2 skipped games`);
+      if(st.blocked.size===0) st.wonInCycle.clear();
+    }
+  }
+}
+// WIN-LIMIT NE-SO (thay cho kieu chan lo lieu):
+// - Nguoi bi chan KHONG bi loc win nua. Thay vao do, khi quay so, server NE so ma
+//   ve cua ho dang cho o nhung hang da co du 4 con (so thu 5 se lam ho du hang).
+//   So do bi day xuong cuoi hang doi, quay so khac truoc.
+// - Chi can 1 nguoi win la mo lai ngay cho tat ca nguoi dang bi chan.
+// - Neu toan bo so con lai deu la so nguy hiem (khong con so an toan de ne) thi
+//   mo chan luon va quay binh thuong - tranh ket game, tranh phai chan lo lieu.
+function releaseAllWinLimitBlocks(roomId, reason){
+  if(!roomId) return;
+  const st = roomWinLimit.get(roomId);
+  if(!st || st.blocked.size===0) return;
+  for(const uid of Array.from(st.blocked.keys())){
+    st.blocked.delete(uid);
+    st.streaks.set(uid, 0);
+    console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${uid} released (${reason})`);
+  }
+  st.wonInCycle.clear();
+}
+// Tap so NGUY HIEM: so ma neu quay ra se lam nguoi bi chan du 1 hang (hang da co 4/5 con).
+function getBlockedDangerNumbers(roomId, game){
+  const danger = new Set();
+  if(!roomId || !game) return danger;
+  const st = roomWinLimit.get(roomId);
+  if(!st || st.blocked.size===0) return danger;
+  const drawnSet = game.drawnSet || new Set(game.drawn || []);
+  for(const p of (game.players || [])){
+    if(p.is_bot) continue;
+    if(!st.blocked.has(p.user_id)) continue;
+    for(const t of normalizePlayerTickets(p)){
+      const ticket = t.ticket;
+      if(!ticket) continue;
+      for(let r=0; r<3; r++){
+        const row = ticket[r];
+        if(!row) continue;
+        const rowNums = row.filter(v=> v!==null && v!==undefined);
+        if(rowNums.length !== 5) continue;
+        const hit = rowNums.filter(n=> drawnSet.has(n));
+        if(hit.length === 4){
+          const missing = rowNums.find(n=> !drawnSet.has(n));
+          if(missing !== undefined && missing !== null) danger.add(missing);
+        }
+      }
+    }
+  }
+  return danger;
+}
+// Chon so ke tiep: neu so ke tiep la so nguy hiem cua nguoi bi chan thi doi cho
+// voi so an toan gan nhat phia sau. Neu khong con so an toan thi mo chan het va quay nhu thuong.
+function pickNextNumberAvoidingBlocked(roomId, game){
+  const idx = game.currentIdx;
+  const next = game.allNumbers[idx];
+  const danger = getBlockedDangerNumbers(roomId, game);
+  if(danger.size===0 || !danger.has(next)) return next;
+  for(let j=idx+1; j<game.allNumbers.length; j++){
+    if(!danger.has(game.allNumbers[j])){
+      const tmp = game.allNumbers[idx];
+      game.allNumbers[idx] = game.allNumbers[j];
+      game.allNumbers[j] = tmp;
+      console.log(`[WIN-LIMIT NE-SO] ${roomId} - deferred dangerous number ${next}, drew ${game.allNumbers[idx]} instead`);
+      return game.allNumbers[idx];
+    }
+  }
+  console.log(`[WIN-LIMIT NE-SO] ${roomId} - no safe numbers left, releasing all blocks and drawing ${next}`);
+  releaseAllWinLimitBlocks(roomId, 'no safe numbers left');
+  return next;
 }
 function applyBotWinToLimit(roomId, allRealIds){
   if(!roomId || String(roomId).startsWith('SOLO-')) return;
@@ -3467,7 +3565,7 @@ socket.join(roomId);
           io.to(roomId).emit('game-ended', {reason:'no numbers left'});
           return;
         }
-        const num = game.allNumbers[game.currentIdx];
+        const num = pickNextNumberAvoidingBlocked(roomId, game);
         const audioVariant = getAudioVariantForNumber(num, game.currentIdx, roomId);
         game.drawn.push(num);
         game.drawnSet.add(num);
@@ -3552,6 +3650,7 @@ socket.join(roomId);
           }
         }
         // Tu day tro xuong, winnersFound = chi nhung nguoi DU DIEU KIEN win (da loc nguoi bi chan)
+        if(blockedWinnersFound.length>0) console.log(`[WIN-LIMIT SKIP] ${roomId} - draw #${game.currentDrawIndex} num ${num}: blocked winners skipped: ${blockedWinnersFound.map(w=>w.player.user_id).join(',')}, eligible: ${eligibleWinnersFound.map(w=>w.player.user_id).join(',')}`);
         winnersFound = eligibleWinnersFound;
         const isSoloRoom = roomId && roomId.startsWith('SOLO-');
 
@@ -3767,6 +3866,7 @@ socket.join(roomId);
 
               // WIN-LIMIT AM THAM: cap nhat streak / blocked sau khi da chia pot xong, khong emit gi them
               try{ applyBingoWinToLimit(roomId, [...new Set(winnersFound.map(w=>w.player.user_id))], (game.players||[]).filter(p=>!p.is_bot).map(p=>p.user_id)); }catch(e){ console.log('[WIN-LIMIT] apply error', e.message); }
+              try{ noteWinLimitSkipped(roomId, [...new Set(blockedWinnersFound.map(w=>w.player.user_id))]); }catch(e){ console.log('[WIN-LIMIT] skip-note error', e.message); }
               await supabase.from('rooms').update({status:'finished', winner_id: winnersFound[0].player.user_id || null}).eq('id',roomId);
               
               activeGames.delete(roomId);

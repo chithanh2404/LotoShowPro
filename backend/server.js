@@ -2659,7 +2659,9 @@ async function changeRoomBet(roomId, userId, newBet){
   if(!room) return { ok: false, error: 'Phòng không tồn tại' };
   const hostId = room.host_id || roomHosts.get(roomId);
   if(hostId && hostId !== userId) return { ok: false, error: 'Chỉ chủ phòng mới được đổi tiền cược' };
-  if(room.status !== 'waiting') return { ok: false, error: `Chỉ đổi cược khi phòng đang chờ. Phòng đang ở trạng thái: ${room.status}` };
+  // FIX: sau khi van ket thuc, DB van giu status='finished' (chi client nhan room-status waiting qua socket).
+  // 'finished' = game da xong, khong con game dang chay -> cho doi cuoc nhu 'waiting'.
+  if(room.status !== 'waiting' && room.status !== 'finished') return { ok: false, error: `Chỉ đổi cược khi phòng đang chờ. Phòng đang ở trạng thái: ${room.status}` };
   const game = activeGames.get(roomId);
   if(game && game.isDrawing) return { ok: false, error: 'Phòng đang quay, không thể đổi cược' };
   const { data: players } = await supabase.from('room_players').select('*').eq('room_id', roomId);
@@ -2674,7 +2676,8 @@ async function changeRoomBet(roomId, userId, newBet){
       ? `Bạn chỉ có ${hostBal.toLocaleString()} demo, không đủ đặt cược ${bet.toLocaleString()} demo`
       : `Bạn chỉ có ${hostBal.toLocaleString()} xu thật, không đủ đặt cược ${bet.toLocaleString()} xu thật` };
   }
-  const { error } = await supabase.from('rooms').update({ bet_amount: bet }).eq('id', roomId);
+  // Dong bo DB ve 'waiting' (room-info da emit waiting) de lan sau khong bi ket o 'finished' nua
+  const { error } = await supabase.from('rooms').update({ bet_amount: bet, status: 'waiting' }).eq('id', roomId);
   if(error) return { ok: false, error: error.message };
   // Cuoc doi => tat ca phai xac nhan lai tu dau
   roomReadyStates.set(roomId, new Map());

@@ -2257,19 +2257,29 @@ const roomReadyStates = new Map(); // roomId -> Map(userId -> isReady)
 const roomHosts = new Map(); // roomId -> hostId cache
 const connectedUserSockets = new Map(); // userId -> Set(socketId) for private chat
 const pendingFriendRequests = new Map(); // key: toUserId_fromUserId -> request data
-// ===== WIN-LIMIT AM THAM: 1 nguoi khong duoc win qua 3 van lien tuc =====
-// - Chi luu trong RAM theo roomId, khong doi DB, khong gui bat cu toast / thong bao nao cho client.
-// - Khi 1 nguoi win 3 van LIEN TUC (thua 1 van la reset streak), ho bi chan am tham:
-//   van sau neu ve cua ho du dieu kien win thi server bo qua, coi nhu chua win, game tiep tuc quay
-//   de nhuong cho nguoi khac. Ho van choi, van mat cuoc nhu nguoi thua neu co nguoi khac win van do.
-// - Nguoi bi chan chi duoc reset khi co 1 nguoi win (mo lai ngay). Trong van bi chan, server NE so cho du hang cua ho thay vi chan win
-//   deu da win it nhat 1 van. Nguoi roi phong thi tu dong bi xoa khoi danh sach cho, tranh ket.
-// - Phong SOLO- mien (chi 1 nguoi that, khong co ai de nhuong).
-// - Bot win / hoa SOLO khong tinh la win cua nguoi that. Last-man-standing giu nguyen, khong tinh vao streak.
+// ===== WIN-LIMIT AM THAM: win 3 van lien tuc -> khoa win 3 van tiep theo, sau do moi mo lai =====
+ // - Chi luu trong RAM theo roomId, khong doi DB, khong gui bat cu toast / thong bao nao cho client.
+ // - Win 3 van LIEN TUC (thua 1 van khi chua bi khoa thi reset streak ve 0) => bi khoa.
+ // - Bi khoa = 3 van tiep theo KHONG DUOC WIN, du ve co du hang:
+ //   + Trong 3 van bi khoa, server NE SO truoc: khong quay so lam ho du hang (hang da co 4/5 con).
+ //   + Neu het so an toan (tat ca so con lai deu la so nguy hiem) thi van quay so do,
+ //     nhung filter win o drawNext se bo qua ho (coi nhu chua win) de khoa van du 3 van.
+ //     KHONG mo khoa som vi het so an toan, KHONG mo khoa som vi co nguoi khac win.
+ //   + Moi van ket thuc ma nguoi bi khoa CO THAM GIA (nguoi khac win / bot win / hoa) thi tru 1
+ //     vao remaining. Du 3 van thi tu dong MO LAI, streak reset ve 0. Van thu 4 tro di duoc win binh thuong.
+ // - Nguoi bi khoa van choi, van mat cuoc nhu nguoi thua neu co nguoi khac win van do.
+ // - Phong SOLO- mien. Bot win / hoa SOLO khong tinh vao streak.
+ // - Last-man: neu chi con 1 nguoi thi van cho win de khong ket game. Van do van tinh la 1 van
+ //   da choi cho nguoi bi khoa (tru remaining) neu ho la nguoi bi khoa, hoac tinh la 1 van win
+ //   (tang streak) neu ho chua bi khoa.
+ // - Roi phong / rot mang / bi kick: GIU NGUYEN streak + khoa cua nguoi do trong phong do,
+ //   de khong lach khoa bang cach roi roi vao lai. Khoa chi dem theo van THAM GIA, nen giu lai
+ //   khong anh huong nguoi con lai. Khi phong bi xoa thi roomWinLimit.delete(roomId) se don sach.
 const MAX_CONSECUTIVE_WINS = 3;
-const roomWinLimit = new Map(); // roomId -> { streaks: Map<userId, number>, wonInCycle: Set<userId>, blocked: Map<userId, { waitingFor: Set<userId> }> }
+const LOCKED_GAMES = 3;
+const roomWinLimit = new Map(); // roomId -> { streaks: Map<userId, number>, blocked: Map<userId, { remaining: number }> }
 function getWinLimitState(roomId){
-  if(!roomWinLimit.has(roomId)) roomWinLimit.set(roomId, { streaks: new Map(), wonInCycle: new Set(), blocked: new Map() });
+  if(!roomWinLimit.has(roomId)) roomWinLimit.set(roomId, { streaks: new Map(), blocked: new Map() });
   return roomWinLimit.get(roomId);
 }
 function isWinBlocked(roomId, userId){
@@ -2278,72 +2288,72 @@ function isWinBlocked(roomId, userId){
   const st = roomWinLimit.get(roomId);
   return !!(st && st.blocked.has(userId));
 }
+// Tru 1 van khoa cho nhung nguoi bi khoa co tham gia van nay. Tra ve Set userId da bi khoa TU TRUOC van nay.
+// Chi goi 1 lan / van ket thuc. Nguoi bi khoa thua van nay KHONG bi reset streak - streak giu = 3
+// cho den khi het 3 van khoa thi moi reset ve 0.
+function consumeLockedGames(roomId, participantIds){
+  const st = roomWinLimit.get(roomId);
+  if(!st || st.blocked.size===0) return new Set();
+  const blockedBefore = new Set(st.blocked.keys());
+  const parts = new Set((participantIds||[]).filter(Boolean));
+  for(const uid of Array.from(blockedBefore)){
+    if(!parts.has(uid)) continue; // khong tham gia van nay thi khong tru
+    const info = st.blocked.get(uid);
+    if(!info) continue;
+    info.remaining = (info.remaining||0) - 1;
+    if(info.remaining <= 0){
+      st.blocked.delete(uid);
+      st.streaks.set(uid, 0);
+      console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${uid} released after ${LOCKED_GAMES} locked games`);
+    }else{
+      st.streaks.set(uid, MAX_CONSECUTIVE_WINS); // giu streak = 3 trong thoi gian bi khoa
+      console.log(`[WIN-LIMIT LOCKED GAME] ${roomId} - ${uid} played locked game, remaining=${info.remaining}`);
+    }
+  }
+  return blockedBefore;
+}
 function applyBingoWinToLimit(roomId, winnerIds, allRealIds){
   if(!roomId || String(roomId).startsWith('SOLO-')) return;
   if(!winnerIds || winnerIds.length===0) return;
   const st = getWinLimitState(roomId);
-  const _prevBlocked = Array.from(st.blocked.keys()); // chan tu truoc van nay - se duoc mo ngay khi co 1 nguoi win
-  const winnerSet = new Set(winnerIds);
   const realList = Array.from(new Set((allRealIds||[]).filter(Boolean)));
-  for(const uid of realList){ if(!winnerSet.has(uid)) st.streaks.set(uid, 0); }
-  for(const uid of winnerIds){ st.streaks.set(uid, (st.streaks.get(uid)||0)+1); st.wonInCycle.add(uid); }
-  for(const [blockedId, info] of Array.from(st.blocked.entries())){
-    for(const wid of winnerIds) info.waitingFor.delete(wid);
-    for(const w of Array.from(info.waitingFor)){ if(!realList.includes(w)) info.waitingFor.delete(w); }
+  const winnerSet = new Set(winnerIds);
+  // 1. Tru 1 van khoa cho nguoi DA BI KHOA TU TRUOC van nay va co tham gia van nay.
+  const blockedBefore = consumeLockedGames(roomId, realList);
+  // 2. Cap nhat streak cho nguoi KHONG BI KHOA TU TRUOC van nay.
+  // Nguoi bi khoa tu truoc: du thua hay win (truong hop dac biet tat ca deu bi khoa / last-man)
+  // deu da duoc tru remaining o buoc 1, KHONG tang streak, KHONG reset streak som.
+  for(const uid of realList){
+    if(blockedBefore.has(uid)) continue;
+    if(!winnerSet.has(uid)) st.streaks.set(uid, 0);
   }
-  let releasedAny = false;
-  for(const [blockedId, info] of Array.from(st.blocked.entries())){
-    if(info.waitingFor.size===0){ st.blocked.delete(blockedId); st.streaks.set(blockedId, 0); releasedAny = true; }
-  }
-  if(releasedAny && st.blocked.size===0) st.wonInCycle.clear();
   for(const uid of winnerIds){
-    if(st.blocked.has(uid)) continue;
-    const streak = st.streaks.get(uid)||0;
-    if(streak < MAX_CONSECUTIVE_WINS) continue;
-    const waitingFor = new Set();
-    for(const other of realList){ if(other===uid) continue; if(st.wonInCycle.has(other)) continue; waitingFor.add(other); }
-    if(waitingFor.size===0){ st.streaks.set(uid, 0); continue; }
-    st.blocked.set(uid, { waitingFor, skipped: 0 });
-    console.log(`[WIN-LIMIT BLOCK] ${roomId} - ${uid} blocked after ${streak} consecutive wins, waitingFor=[${Array.from(waitingFor).join(',')}]`);
-  }
-  // WIN-LIMIT NE-SO: co 1 nguoi win -> mo lai ngay cho nguoi bi chan TU TRUOC van nay.
-  // Nguoi vua bi chan boi chinh van nay (streak vua dat 3) thi GIU NGUYEN de ap dung van sau.
-  for(const _pb of _prevBlocked){
-    if(st.blocked.has(_pb)){
-      st.blocked.delete(_pb);
-      st.streaks.set(_pb, 0);
-      console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${_pb} released, 1 player won this game`);
-    }
-  }
-  if(st.blocked.size===0) st.wonInCycle.clear();
-}
-// WIN-LIMIT: ghi nhan 1 van bi skip (ve du win nhung bi chan, co nguoi khac win thay).
-// Sau 2 van bi skip thi tu dong giai chan - tranh ket vinh vien khi doi thu khong bao gio win.
-// Chi goi sau khi da chia pot xong (van da co nguoi win hop le). Khong emit, khong toast.
-function noteWinLimitSkipped(roomId, userIds){
-  if(!roomId || !userIds || userIds.length===0) return;
-  const st = roomWinLimit.get(roomId);
-  if(!st) return;
-  for(const uid of userIds){
-    const info = st.blocked.get(uid);
-    if(!info) continue;
-    info.skipped = (info.skipped||0)+1;
-    console.log(`[WIN-LIMIT SKIP] ${roomId} - ${uid} win skipped (${info.skipped}/2), still waitingFor=[${Array.from(info.waitingFor).join(',')}]`);
-    if(info.skipped>=2){
-      st.blocked.delete(uid);
-      st.streaks.set(uid, 0);
-      console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${uid} released after 2 skipped games`);
-      if(st.blocked.size===0) st.wonInCycle.clear();
+    if(blockedBefore.has(uid)) continue;
+    const nv = (st.streaks.get(uid)||0) + 1;
+    st.streaks.set(uid, nv);
+    if(nv >= MAX_CONSECUTIVE_WINS){
+      st.blocked.set(uid, { remaining: LOCKED_GAMES });
+      console.log(`[WIN-LIMIT BLOCK] ${roomId} - ${uid} blocked after ${nv} consecutive wins, locked next ${LOCKED_GAMES} games`);
     }
   }
 }
-// WIN-LIMIT NE-SO (thay cho kieu chan lo lieu):
-// - Nguoi bi chan KHONG bi loc win nua. Thay vao do, khi quay so, server NE so ma
+function applyBotWinToLimit(roomId, allRealIds){
+  if(!roomId || String(roomId).startsWith('SOLO-')) return;
+  const st = getWinLimitState(roomId);
+  const realList = Array.from(new Set((allRealIds||[]).filter(Boolean)));
+  // Bot win = 1 van ket thuc, nguoi bi khoa co tham gia thi tru 1 van khoa.
+  const blockedBefore = consumeLockedGames(roomId, realList);
+  for(const uid of realList){
+    if(blockedBefore.has(uid)) continue; // da tru remaining, giu streak = 3 den khi het khoa
+    st.streaks.set(uid, 0); // nguoi khong bi khoa thua van nay -> reset streak
+  }
+}
+// WIN-LIMIT NE-SO (giu nguyen co che cu, chi doi dieu kien mo khoa):
+// - Nguoi bi khoa KHONG bi loc win ngay. Thay vao do, khi quay so, server NE so ma
 //   ve cua ho dang cho o nhung hang da co du 4 con (so thu 5 se lam ho du hang).
 //   So do bi day xuong cuoi hang doi, quay so khac truoc.
-// - Chi can 1 nguoi win la mo lai ngay cho tat ca nguoi dang bi chan.
-// - Neu toan bo so con lai deu la so nguy hiem (khong con so an toan de ne) thi
-//   mo chan luon va quay binh thuong - tranh ket game, tranh phai chan lo lieu.
+// - Neu toan bo so con lai deu la so nguy hiem thi KHONG mo khoa som, van quay so do.
+//   Filter win o drawNext se bo qua nguoi bi khoa de khoa van du 3 van.
 function releaseAllWinLimitBlocks(roomId, reason){
   if(!roomId) return;
   const st = roomWinLimit.get(roomId);
@@ -2353,7 +2363,6 @@ function releaseAllWinLimitBlocks(roomId, reason){
     st.streaks.set(uid, 0);
     console.log(`[WIN-LIMIT RELEASE] ${roomId} - ${uid} released (${reason})`);
   }
-  st.wonInCycle.clear();
 }
 // Tap so NGUY HIEM: so ma neu quay ra se lam nguoi bi chan du 1 hang (hang da co 4/5 con).
 function getBlockedDangerNumbers(roomId, game){
@@ -2384,7 +2393,8 @@ function getBlockedDangerNumbers(roomId, game){
   return danger;
 }
 // Chon so ke tiep: neu so ke tiep la so nguy hiem cua nguoi bi chan thi doi cho
-// voi so an toan gan nhat phia sau. Neu khong con so an toan thi mo chan het va quay nhu thuong.
+// voi so an toan gan nhat phia sau. Neu khong con so an toan thi GIU KHOA va quay nhu thuong -
+// filter win se lo phan con lai, khong mo khoa som.
 function pickNextNumberAvoidingBlocked(roomId, game){
   const idx = game.currentIdx;
   const next = game.allNumbers[idx];
@@ -2399,32 +2409,13 @@ function pickNextNumberAvoidingBlocked(roomId, game){
       return game.allNumbers[idx];
     }
   }
-  console.log(`[WIN-LIMIT NE-SO] ${roomId} - no safe numbers left, releasing all blocks and drawing ${next}`);
-  releaseAllWinLimitBlocks(roomId, 'no safe numbers left');
+  console.log(`[WIN-LIMIT NE-SO] ${roomId} - no safe numbers left, KEEP BLOCK (remaining counts by finished game), drawing ${next} - win filter will skip blocked`);
   return next;
 }
-function applyBotWinToLimit(roomId, allRealIds){
-  if(!roomId || String(roomId).startsWith('SOLO-')) return;
-  const st = getWinLimitState(roomId);
-  const realList = Array.from(new Set((allRealIds||[]).filter(Boolean)));
-  for(const uid of realList){ if(!st.blocked.has(uid)) st.streaks.set(uid, 0); }
-  for(const [blockedId, info] of Array.from(st.blocked.entries())){
-    for(const w of Array.from(info.waitingFor)){ if(!realList.includes(w)) info.waitingFor.delete(w); }
-    if(info.waitingFor.size===0){ st.blocked.delete(blockedId); st.streaks.set(blockedId, 0); }
-  }
-  if(st.blocked.size===0) st.wonInCycle.clear();
-}
 function onWinLimitPlayerLeft(roomId, leftUserId){
-  if(!roomId || !leftUserId) return;
-  const st = roomWinLimit.get(roomId);
-  if(!st) return;
-  st.streaks.delete(leftUserId);
-  st.wonInCycle.delete(leftUserId);
-  for(const [blockedId, info] of Array.from(st.blocked.entries())){
-    info.waitingFor.delete(leftUserId);
-    if(info.waitingFor.size===0){ st.blocked.delete(blockedId); st.streaks.set(blockedId, 0); }
-  }
-  if(st.blocked.size===0) st.wonInCycle.clear();
+  // GIU NGUYEN streak + khoa: khoa dem theo van tham gia, roi phong khong lam mat khoa,
+  // khong anh huong nguoi con lai (khong con waitingFor). Khong xoa o day.
+  return;
 }
 
 // ===== RECONNECT GRACE - tự động thử lại 3 lần trước khi đá =====
@@ -3626,23 +3617,8 @@ socket.join(roomId);
         // win thi nguoi do win 1 minh, nguoi bi chan tinh la thua van do.
         let blockedWinnersFound = winnersFound.filter(w=> isWinBlocked(roomId, w.player.user_id));
         let eligibleWinnersFound = winnersFound.filter(w=> !isWinBlocked(roomId, w.player.user_id));
-        // Prune waitingFor theo danh sach hien tai (nguoi da roi thi khong can doi nua) - am tham
-        {
-          const _st = roomWinLimit.get(roomId);
-          if(_st){
-            const _curIds = (game.players||[]).filter(p=>!p.is_bot).map(p=>p.user_id);
-            for(const [bid, info] of Array.from(_st.blocked.entries())){
-              for(const w of Array.from(info.waitingFor)){ if(!_curIds.includes(w)) info.waitingFor.delete(w); }
-              if(info.waitingFor.size===0){ _st.blocked.delete(bid); _st.streaks.set(bid, 0); }
-            }
-            if(_st.blocked.size===0) _st.wonInCycle.clear();
-            // Sau khi prune, co the co nguoi vua duoc giai chan -> tinh lai eligible
-            if(blockedWinnersFound.length>0){
-              blockedWinnersFound = winnersFound.filter(w=> isWinBlocked(roomId, w.player.user_id));
-              eligibleWinnersFound = winnersFound.filter(w=> !isWinBlocked(roomId, w.player.user_id));
-            }
-          }
-        }
+        // WIN-LIMIT MOI: khong prune / khong mo khoa som. Khoa chi tru khi 1 van ket thuc
+        // (trong applyBingoWinToLimit / applyBotWinToLimit). O day chi giu filter win.
         // Chong ket: neu tat ca nguoi that trong phong deu dang bi chan thi cho ho win binh thuong
         {
           const _realInGame = (game.players||[]).filter(p=>!p.is_bot);
@@ -3867,9 +3843,10 @@ socket.join(roomId);
                 }
               }
 
-              // WIN-LIMIT AM THAM: cap nhat streak / blocked sau khi da chia pot xong, khong emit gi them
+              // WIN-LIMIT MOI: cap nhat streak / tru 1 van khoa sau khi da chia pot xong, khong emit gi them.
+              // Nguoi bi khoa tu truoc van nay duoc tru 1 van khoa o trong applyBingoWinToLimit,
+              // du van nay co nguoi khac win. KHONG mo khoa som.
               try{ applyBingoWinToLimit(roomId, [...new Set(winnersFound.map(w=>w.player.user_id))], (game.players||[]).filter(p=>!p.is_bot).map(p=>p.user_id)); }catch(e){ console.log('[WIN-LIMIT] apply error', e.message); }
-              try{ noteWinLimitSkipped(roomId, [...new Set(blockedWinnersFound.map(w=>w.player.user_id))]); }catch(e){ console.log('[WIN-LIMIT] skip-note error', e.message); }
               await supabase.from('rooms').update({status:'finished', winner_id: winnersFound[0].player.user_id || null}).eq('id',roomId);
               
               activeGames.delete(roomId);

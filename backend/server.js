@@ -59,6 +59,41 @@ function formatVnTime(d){
     return new Intl.DateTimeFormat('vi-VN', {timeZone:'Asia/Ho_Chi_Minh', day:'2-digit', month:'2-digit', year:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false}).format(d || new Date());
   }catch(e){ return (d || new Date()).toISOString(); }
 }
+// ===== SITE GATE: MAT KHAU THEO NGAY CHO KHACH CHUA LOGIN =====
+// Quy tac: <thu VN 2 so><ngay 2 so><thang 2 so>. Thu VN: CN=01, T2=02, T3=03, T4=04, T5=05, T6=06, T7=07.
+// VD: T6 ngay 11 thang 12 => 061112. Chi server tinh, khong tra mat khau ve client.
+// Gio lay theo Asia/Ho_Chi_Minh de khop gio VN du server dat o dau.
+function getSitePasswordForDate(d){
+  try{
+    const date = d || new Date();
+    const parts = new Intl.DateTimeFormat('en-GB', {timeZone:'Asia/Ho_Chi_Minh', weekday:'short', day:'2-digit', month:'2-digit'}).formatToParts(date);
+    const get = (t)=>{ const p = parts.find((x)=>x.type===t); return p ? p.value : ''; };
+    const wdMap = {Sun:'01', Mon:'02', Tue:'03', Wed:'04', Thu:'05', Fri:'06', Sat:'07'};
+    const wd = wdMap[get('weekday')] || '01';
+    return wd + get('day') + get('month');
+  }catch(e){
+    const date = d || new Date();
+    const wd = String(date.getDay() + 1).padStart(2,'0');
+    return wd + String(date.getDate()).padStart(2,'0') + String(date.getMonth() + 1).padStart(2,'0');
+  }
+}
+function isSitePasswordValid(pw){
+  if(typeof pw !== 'string') return false;
+  const input = pw.trim();
+  if(!input) return false;
+  const expected = getSitePasswordForDate(new Date());
+  try{
+    if(input.length !== expected.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(input), Buffer.from(expected));
+  }catch(e){ return input === expected; }
+}
+app.post('/api/site-password/verify', (req,res)=>{
+  try{
+    const pw = (req.body && req.body.password) || (req.body && req.body.pass) || '';
+    if(isSitePasswordValid(pw)) return res.json({ok:true});
+    return res.status(401).json({ok:false, error:'Sai mat khau'});
+  }catch(e){ return res.status(401).json({ok:false, error:'Sai mat khau'}); }
+});
 // Theo doi cac lenh rut da bao Telegram thanh cong -> watcher khong gui trung.
 // Chi luu trong RAM: restart server se preload lai lenh cu (xem ben duoi).
 const notifiedWithdrawals = new Set();

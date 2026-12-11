@@ -1965,7 +1965,7 @@ app.post('/api/rooms', async (req,res)=>{
   const _clientTicketsCreate = extractTicketsFromClient(req.body);
   const isCaro = (gameType==='caro' || gameId==='caro' || (name&&name.toLowerCase().includes('caro')) || (roomId&&roomId.startsWith('CARO-')));
   const id = roomId || (isCaro ? 'CARO-'+nanoid(6).toUpperCase() : 'LOTO-'+nanoid(6).toUpperCase());
-  const fee = isCaro ? 10 : 6;
+  const fee = isCaro ? 10 : 20; // PHI PHONG RIENG TU TAO: Loto 20%, Caro giu 10%
   // BO 36 DUNG CHUNG: neu client gui kem bo 36 vua chon luc tao phong (ticketPool) thi luu lam bo chung cua phong.
   const _poolFromClient = !isCaro ? normalizeTicketPool(req.body.ticketPool || req.body.ticket_pool || req.body.pool36) : null;
   if(_poolFromClient) roomTicketPools.set(id, {tickets: _poolFromClient, createdAt: Date.now()});

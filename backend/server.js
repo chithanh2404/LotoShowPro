@@ -4482,6 +4482,15 @@ socket.join(roomId);
     }catch(e){ console.log('change-ticket error', e.message); }
   });
 
+  // ==== DANG DOI VE: chi broadcast, khong doi DB / ready ====
+  // Frontend gui khi mo man hinh doi ve, gui lai changing:false khi huy / doi xong.
+  socket.on('changing-ticket', ({roomId, userId, changing})=>{
+    try{
+      if(!roomId || !userId) return;
+      io.to(roomId).emit('player-changing-ticket', {roomId, userId, changing: !!changing});
+    }catch(e){ console.log('changing-ticket error', e.message); }
+  });
+
 // ==== KICK PLAYER - CHI CHU PHONG, CHI KHI PHONG DANG CHO ====
   socket.on('kick-player', async ({roomId, userId, targetUserId, targetUsername})=>{
     try{

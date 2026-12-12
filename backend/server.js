@@ -19,7 +19,7 @@ const io = new Server(server, {
   connectionStateRecovery: { maxDisconnectionDuration: 2 * 60 * 1000 }
 });
 
-app.use(cors({ origin: "*" }));
+app.use(cors({ origin: true, credentials: true })); // GATED APP: phai reflect origin + credentials de fetch signed-url cross-site (Blogger -> Render) khong bi chan
 app.use(express.json());
 
 const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_KEY);
@@ -87,12 +87,48 @@ function isSitePasswordValid(pw){
     return crypto.timingSafeEqual(Buffer.from(input), Buffer.from(expected));
   }catch(e){ return input === expected; }
 }
-app.post('/api/site-password/verify', (req,res)=>{
+// ===== GATED APP.JS TREN SUPABASE (file tach rieng) =====
+// app.js up len Supabase Storage bucket PRIVATE (khong public).
+// Server chi cap signed URL ngan han (120s) sau khi:
+//  (1) nhap dung mat khau ngay o siteGateInput, hoac
+//  (2) da co Supabase session hop le (da login).
+// Client fetch signed URL roi chay app.js qua Blob. Doan duoc URL cu cung khong tai duoc
+// vi het han / khong co token, va bucket PRIVATE khong cho truy cap public.
+// Cau hinh: SUPABASE_APP_BUCKET (mac dinh 'app'), SUPABASE_APP_PATH (mac dinh 'app.js')
+const SUPABASE_APP_BUCKET = process.env.SUPABASE_APP_BUCKET || 'app';
+const SUPABASE_APP_PATH = process.env.SUPABASE_APP_PATH || 'app.js';
+async function getSignedAppUrl(){
+  try{
+    const {data, error} = await supabase.storage.from(SUPABASE_APP_BUCKET).createSignedUrl(SUPABASE_APP_PATH, 120);
+    if(error) throw error;
+    if(!data || !data.signedUrl) throw new Error('Khong tao duoc signed URL');
+    return data.signedUrl;
+  }catch(e){
+    console.log('[APP-JS] createSignedUrl fail:', e.message);
+    return null;
+  }
+}
+app.post('/api/site-password/verify', async (req,res)=>{
   try{
     const pw = (req.body && req.body.password) || (req.body && req.body.pass) || '';
-    if(isSitePasswordValid(pw)) return res.json({ok:true});
-    return res.status(401).json({ok:false, error:'Sai mat khau'});
+    if(!isSitePasswordValid(pw)) return res.status(401).json({ok:false, error:'Sai mat khau'});
+    const signedUrl = await getSignedAppUrl();
+    if(!signedUrl) return res.status(500).json({ok:false, error:'App chua duoc upload len Supabase hoac sai SUPABASE_APP_BUCKET / SUPABASE_APP_PATH'});
+    return res.json({ok:true, signedUrl});
   }catch(e){ return res.status(401).json({ok:false, error:'Sai mat khau'}); }
+});
+// Da login: khong can nhap pass cong, chi can Supabase access_token hop le de lay signed URL.
+app.get('/api/app/signed-url', async (req,res)=>{
+  try{
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    if(!token) return res.status(401).json({ok:false, error:'Thieu token'});
+    const {data, error} = await supabase.auth.getUser(token);
+    if(error || !data || !data.user) return res.status(401).json({ok:false, error:'Session khong hop le'});
+    const signedUrl = await getSignedAppUrl();
+    if(!signedUrl) return res.status(500).json({ok:false, error:'App chua duoc upload len Supabase hoac sai SUPABASE_APP_BUCKET / SUPABASE_APP_PATH'});
+    return res.json({ok:true, signedUrl});
+  }catch(e){ return res.status(401).json({ok:false, error:'Session khong hop le'}); }
 });
 // Theo doi cac lenh rut da bao Telegram thanh cong -> watcher khong gui trung.
 // Chi luu trong RAM: restart server se preload lai lenh cu (xem ben duoi).

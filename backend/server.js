@@ -94,9 +94,10 @@ function isSitePasswordValid(pw){
 //  (2) da co Supabase session hop le (da login).
 // Client fetch signed URL roi chay app.js qua Blob. Doan duoc URL cu cung khong tai duoc
 // vi het han / khong co token, va bucket PRIVATE khong cho truy cap public.
-// Cau hinh: SUPABASE_APP_BUCKET (mac dinh 'app'), SUPABASE_APP_PATH (mac dinh 'app.js')
+// Cau hinh: SUPABASE_APP_BUCKET (mac dinh 'app'), SUPABASE_APP_PATH (mac dinh 'app.js'), SUPABASE_GAME_PATH (mac dinh 'game-main.js')
 const SUPABASE_APP_BUCKET = process.env.SUPABASE_APP_BUCKET || 'app';
 const SUPABASE_APP_PATH = process.env.SUPABASE_APP_PATH || 'app.js';
+const SUPABASE_GAME_PATH = process.env.SUPABASE_GAME_PATH || 'game-main.js';
 async function getSignedAppUrl(){
   try{
     const {data, error} = await supabase.storage.from(SUPABASE_APP_BUCKET).createSignedUrl(SUPABASE_APP_PATH, 120);
@@ -108,13 +109,29 @@ async function getSignedAppUrl(){
     return null;
   }
 }
+async function getSignedGameUrl(){
+  try{
+    const {data, error} = await supabase.storage.from(SUPABASE_APP_BUCKET).createSignedUrl(SUPABASE_GAME_PATH, 120);
+    if(error) throw error;
+    if(!data || !data.signedUrl) throw new Error('Khong tao duoc signed URL cho game-main.js');
+    return data.signedUrl;
+  }catch(e){
+    console.log('[GAME-MAIN] createSignedUrl fail:', e.message);
+    return null;
+  }
+}
 app.post('/api/site-password/verify', async (req,res)=>{
   try{
     const pw = (req.body && req.body.password) || (req.body && req.body.pass) || '';
     if(!isSitePasswordValid(pw)) return res.status(401).json({ok:false, error:'Sai mat khau'});
     const signedUrl = await getSignedAppUrl();
     if(!signedUrl) return res.status(500).json({ok:false, error:'App chua duoc upload len Supabase hoac sai SUPABASE_APP_BUCKET / SUPABASE_APP_PATH'});
-    return res.json({ok:true, signedUrl});
+    // GAME-MAIN: tra them gameSignedUrl de client tai 1 lan, khoi goi them request.
+    // Neu chua upload game-main.js thi tra null, client se tu fallback goi /api/app/game-signed-url
+    // va chi warn, khong lam hong cong / app.js.
+    const gameSignedUrl = await getSignedGameUrl();
+    if(!gameSignedUrl) console.log('[GAME-MAIN] verify: chua co game-main.js trong bucket, client se fallback /api/app/game-signed-url');
+    return res.json({ok:true, signedUrl, gameSignedUrl: gameSignedUrl || null});
   }catch(e){ return res.status(401).json({ok:false, error:'Sai mat khau'}); }
 });
 // Da login: khong can nhap pass cong, chi can Supabase access_token hop le de lay signed URL.
@@ -128,6 +145,21 @@ app.get('/api/app/signed-url', async (req,res)=>{
     const signedUrl = await getSignedAppUrl();
     if(!signedUrl) return res.status(500).json({ok:false, error:'App chua duoc upload len Supabase hoac sai SUPABASE_APP_BUCKET / SUPABASE_APP_PATH'});
     return res.json({ok:true, signedUrl});
+  }catch(e){ return res.status(401).json({ok:false, error:'Session khong hop le'}); }
+});
+// GAME-MAIN: cap signed URL cho game-main.js (toan bo game logic tach khoi Theme).
+// Dung cho truong hop da login (auto-load) hoac khi verify khong tra gameSignedUrl.
+// Client (Theme TRACKING-ONLY) goi endpoint nay qua tryLoadGameMain().
+app.get('/api/app/game-signed-url', async (req,res)=>{
+  try{
+    const auth = req.headers.authorization || '';
+    const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+    if(!token) return res.status(401).json({ok:false, error:'Thieu token'});
+    const {data, error} = await supabase.auth.getUser(token);
+    if(error || !data || !data.user) return res.status(401).json({ok:false, error:'Session khong hop le'});
+    const gameSignedUrl = await getSignedGameUrl();
+    if(!gameSignedUrl) return res.status(500).json({ok:false, error:'Game-main chua duoc upload len Supabase hoac sai SUPABASE_APP_BUCKET / SUPABASE_GAME_PATH'});
+    return res.json({ok:true, signedUrl: gameSignedUrl, gameSignedUrl});
   }catch(e){ return res.status(401).json({ok:false, error:'Session khong hop le'}); }
 });
 // Theo doi cac lenh rut da bao Telegram thanh cong -> watcher khong gui trung.

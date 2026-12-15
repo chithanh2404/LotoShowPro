@@ -2357,6 +2357,22 @@ const activeGames = new Map();
 const WINNER_ANNOUNCE_MS = 10500;
 const roomAudioModes = new Map(); // audio mode sync
 const roomReadyStates = new Map(); // roomId -> Map(userId -> isReady)
+// AUTO-KICK AFK (30s): chi kick khi waiting + chua san sang + KHONG dang doi ve.
+// roomChangingStates: roomId -> Map(userId -> true) — server la source of truth, khong chi broadcast.
+// roomNotReadySince: roomId -> Map(userId -> timestamp ms) — moc bat dau tinh 30s chua san sang.
+// Khi dang doi ve: tam dung dem (xoa moc). Khi het doi ve ma van chua san sang: bat dau dem lai tu 0.
+// Khi san sang: xoa moc. Khi vao phong / doi ve xong ma van chua san sang: bat dau dem.
+const roomChangingStates = new Map();
+const roomNotReadySince = new Map();
+const AUTO_KICK_NOT_READY_MS = 30 * 1000;
+function _getRoomMap(map, roomId){ if(!map.has(roomId)) map.set(roomId, new Map()); return map.get(roomId); }
+function _markNotReadySince(roomId, userId){ _getRoomMap(roomNotReadySince, roomId).set(userId, Date.now()); }
+function _clearNotReadySince(roomId, userId){ const m = roomNotReadySince.get(roomId); if(m) m.delete(userId); }
+function _setChanging(roomId, userId, changing){
+  const m = _getRoomMap(roomChangingStates, roomId);
+  if(changing){ m.set(userId, true); _clearNotReadySince(roomId, userId); }
+  else { m.delete(userId); }
+}
 const roomHosts = new Map(); // roomId -> hostId cache
 const connectedUserSockets = new Map(); // userId -> Set(socketId) for private chat
 const pendingFriendRequests = new Map(); // key: toUserId_fromUserId -> request data
@@ -2582,6 +2598,66 @@ async function broadcastPlayersWithReady(roomId){
     io.to(roomId).emit('room-info', { ...room, hostId: room.host_id, host_id: room.host_id });
   }catch(e){ console.log('broadcastPlayersWithReady error', e.message); }
 }
+// ==== AUTO-KICK NGUOI CHOI KHONG SAN SANG QUA 30s ====
+// Dung chung 1 luong xoa nhu kick-player tay: xoa row room_players, xoa ready/changing,
+// emit player-kicked (reason:'auto_not_ready') TRUOC khi cat socket, broadcast players-update, chuyen host neu can.
+// KHONG tru tien / KHONG tinh la roi tu y / KHONG kich hoat last-man: phong dang waiting, chua quay, chua co pot.
+// Chi goi khi room.status==='waiting' va khong co game dang quay. Bot + host (luon ready) khong bao gio bi kick.
+async function autoKickNotReadyPlayer(roomId, targetUserId){
+  try{
+    const {data: room} = await supabase.from('rooms').select('*').eq('id', roomId).single();
+    if(!room || room.status !== 'waiting') return false;
+    const game = activeGames.get(roomId);
+    if((game && game.isDrawing) || room.status === 'playing' || room.status === 'counting') return false;
+    const hostId = room.host_id || roomHosts.get(roomId);
+    if(hostId && hostId === targetUserId) return false; // host luon ready
+    const {data: target} = await supabase.from('room_players').select('*').eq('room_id', roomId).eq('user_id', targetUserId).maybeSingle();
+    if(!target || target.is_bot) return false;
+    // Kiem tra lai ngay truoc khi kick: neu vua san sang / vua mo doi ve thi bo qua (tranh race voi toggle-ready / changing-ticket).
+    const readyMap = roomReadyStates.get(roomId);
+    if(readyMap && readyMap.get(targetUserId)) return false;
+    const changingMap = roomChangingStates.get(roomId);
+    if(changingMap && changingMap.get(targetUserId)) return false;
+    const kickedName = target.username || 'Người chơi';
+    await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', targetUserId);
+    if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(targetUserId);
+    _clearNotReadySince(roomId, targetUserId);
+    if(roomChangingStates.has(roomId)) roomChangingStates.get(roomId).delete(targetUserId);
+    console.log(`[AUTO-KICK] ${roomId} - auto kick ${targetUserId} (${kickedName}) vi khong san sang qua 30s`);
+    io.to(roomId).emit('player-kicked', {roomId, userId: targetUserId, username: kickedName, kickedBy: 'system', reason: 'auto_not_ready', message: `${kickedName} đã bị mời ra khỏi phòng vì không sẵn sàng quá 30 giây`});
+    try{ onWinLimitPlayerLeft(roomId, targetUserId); }catch(e){}
+    try{
+      const sids = connectedUserSockets.get(targetUserId);
+      if(sids){ for(const sid of [...sids]){ const skt = io.sockets.sockets.get(sid); if(skt) skt.leave(roomId); } }
+    }catch(e){}
+    const {data: players} = await supabase.from('room_players').select('*').eq('room_id', roomId);
+    io.to(roomId).emit('players-update', attachReady(roomId, players, hostId));
+    await transferHostIfNeeded(roomId, targetUserId, 'host_auto_kicked');
+    return true;
+  }catch(e){ console.log('autoKickNotReadyPlayer error', e.message); return false; }
+}
+async function sweepAutoKickNotReady(){
+  try{
+    const now = Date.now();
+    for(const [roomId, sinceMap] of [...roomNotReadySince.entries()]){
+      if(!sinceMap || sinceMap.size === 0) continue;
+      const {data: room} = await supabase.from('rooms').select('id,status').eq('id', roomId).single();
+      if(!room || room.status !== 'waiting'){ roomNotReadySince.delete(roomId); continue; }
+      const game = activeGames.get(roomId);
+      if(game && game.isDrawing) continue;
+      for(const [userId, since] of [...sinceMap.entries()]){
+        if(now - since < AUTO_KICK_NOT_READY_MS) continue;
+        // Neu dang doi ve thi tam dung (da xoa moc o _setChanging, nhung phong truong hop race).
+        const changingMap = roomChangingStates.get(roomId);
+        if(changingMap && changingMap.get(userId)){ _clearNotReadySince(roomId, userId); continue; }
+        const ok = await autoKickNotReadyPlayer(roomId, userId);
+        if(!ok) _clearNotReadySince(roomId, userId); // tranh quet lai mai neu khong kick duoc (vd da roi phong)
+      }
+    }
+  }catch(e){ console.log('[AUTO-KICK-SWEEP] error', e.message); }
+}
+// Quet moi 10s de kick dung hen ~30s (khong doi toi cleanup 60s). Khong dung setInterval rieng cho tung nguoi choi.
+setInterval(()=>{ sweepAutoKickNotReady().catch(e=>console.log('[AUTO-KICK-SWEEP] error', e.message)); }, 10 * 1000);
 // Chuyen host: chi goi khi host cu da roi that / bi kick / mat mang qua han.
 // Khong doi khi host chi tam roi (keepSeat) - truong hop do da return som truoc khi goi ham nay.
 async function transferHostIfNeeded(roomId, leavingUserId, reason){
@@ -3039,6 +3115,16 @@ io.on('connection', (socket)=>{
 socket.join(roomId);
     socket.data.userId = userId;
     socket.data.roomId = roomId;
+    // AUTO-KICK: vao phong khi waiting + khong phai host + chua san sang -> bat dau dem 30s.
+    // Vao lai giua van dang quay (rejoin) thi khong dem, vi luc do khong can bam San sang.
+    try{
+      const _hostJoin = room.host_id || roomHosts.get(roomId);
+      const _isPlayingJoin = (room.status === 'playing' || room.status === 'counting');
+      if(!_isPlayingJoin && _hostJoin !== userId){
+        const _rm = roomReadyStates.get(roomId);
+        if(!(_rm && _rm.get(userId))) _markNotReadySince(roomId, userId);
+      }
+    }catch(e){}
     // Track for private chat
     if(!connectedUserSockets.has(userId)){
       connectedUserSockets.set(userId, new Set());
@@ -4437,6 +4523,9 @@ socket.join(roomId);
       }
       const readyMap = roomReadyStates.get(roomId);
       readyMap.set(userId, !!isReady);
+      // AUTO-KICK: san sang -> dung dem; bo san sang -> dem lai tu 0 (neu khong dang doi ve).
+      if(isReady) _clearNotReadySince(roomId, userId);
+      else { const cm = roomChangingStates.get(roomId); if(!(cm && cm.get(userId))) _markNotReadySince(roomId, userId); }
       console.log(`[READY] ${roomId} - ${userId} isReady=${isReady}`);
 
       // Lấy username
@@ -4546,6 +4635,9 @@ socket.join(roomId);
       io.to(roomId).emit('players-update', playersWithReady);
       io.to(roomId).emit('ready-update', {roomId, userId, username, isReady: false});
       io.to(roomId).emit('ticket-ready-update', { roomId, userId, username, isReady: false, isHost: false, showBadge: false, badgeText: '⏳ Chưa sẵn sàng' });
+      // AUTO-KICK: doi ve xong -> het doi ve, ve chua san sang -> bat dau dem 30s tu luc nay.
+      _setChanging(roomId, userId, false);
+      _markNotReadySince(roomId, userId);
 
     }catch(e){ console.log('change-ticket error', e.message); }
   });
@@ -4555,6 +4647,12 @@ socket.join(roomId);
   socket.on('changing-ticket', ({roomId, userId, changing})=>{
     try{
       if(!roomId || !userId) return;
+      _setChanging(roomId, userId, !!changing);
+      // Het doi ve ma van chua san sang -> dem lai tu 0. Dang doi ve -> tam dung dem.
+      if(!changing){
+        const readyMap = roomReadyStates.get(roomId);
+        if(!(readyMap && readyMap.get(userId))) _markNotReadySince(roomId, userId);
+      }
       io.to(roomId).emit('player-changing-ticket', {roomId, userId, changing: !!changing});
     }catch(e){ console.log('changing-ticket error', e.message); }
   });
@@ -4584,6 +4682,8 @@ socket.join(roomId);
       const kickedName = target.username || targetUsername || 'Người chơi';
       await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', targetUserId);
       if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(targetUserId);
+      _clearNotReadySince(roomId, targetUserId);
+      if(roomChangingStates.has(roomId)) roomChangingStates.get(roomId).delete(targetUserId);
       console.log(`[KICK] ${roomId} - host ${userId} kicked ${targetUserId} (${kickedName})`);
       // Bao cho ca phong TRUOC khi cat socket cua nguoi bi kick khoi room
       io.to(roomId).emit('player-kicked', {roomId, userId: targetUserId, username: kickedName, kickedBy: userId});

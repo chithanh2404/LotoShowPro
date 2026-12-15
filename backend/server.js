@@ -2363,6 +2363,7 @@ const roomReadyStates = new Map(); // roomId -> Map(userId -> isReady)
 // Khi dang doi ve: tam dung dem (xoa moc). Khi het doi ve ma van chua san sang: bat dau dem lai tu 0.
 // Khi san sang: xoa moc. Khi vao phong / doi ve xong ma van chua san sang: bat dau dem.
 const roomChangingStates = new Map();
+const roomChangingSince = new Map(); // roomId -> Map(userId -> timestamp) — de phat hien changing:true bi ket (client quen gui changing:false)
 const roomNotReadySince = new Map();
 const AUTO_KICK_NOT_READY_MS = 30 * 1000;
 function _getRoomMap(map, roomId){ if(!map.has(roomId)) map.set(roomId, new Map()); return map.get(roomId); }
@@ -2370,8 +2371,22 @@ function _markNotReadySince(roomId, userId){ _getRoomMap(roomNotReadySince, room
 function _clearNotReadySince(roomId, userId){ const m = roomNotReadySince.get(roomId); if(m) m.delete(userId); }
 function _setChanging(roomId, userId, changing){
   const m = _getRoomMap(roomChangingStates, roomId);
-  if(changing){ m.set(userId, true); _clearNotReadySince(roomId, userId); }
-  else { m.delete(userId); }
+  if(changing){ m.set(userId, true); _getRoomMap(roomChangingSince, roomId).set(userId, Date.now()); _clearNotReadySince(roomId, userId); }
+  else { m.delete(userId); const cm = roomChangingSince.get(roomId); if(cm) cm.delete(userId); }
+}
+function _isActuallyChanging(roomId, userId){
+  const m = roomChangingStates.get(roomId);
+  if(!(m && m.get(userId))) return false;
+  // CHANGING KET: client mo man doi ve roi khong gui changing:false (tat modal / loi frontend)
+  // -> qua 120s thi coi nhu KHONG con doi ve nua, de sweep gieo moc + kick sau 30s tiep theo.
+  const sinceMap = roomChangingSince.get(roomId);
+  const since = sinceMap ? sinceMap.get(userId) : null;
+  if(since && Date.now() - since > 120 * 1000){
+    console.log(`[AUTO-KICK] ${roomId} - ${userId} changing:true ket >120s, coi nhu khong doi ve`);
+    _setChanging(roomId, userId, false);
+    return false;
+  }
+  return true;
 }
 const roomHosts = new Map(); // roomId -> hostId cache
 const connectedUserSockets = new Map(); // userId -> Set(socketId) for private chat
@@ -2616,8 +2631,7 @@ async function autoKickNotReadyPlayer(roomId, targetUserId){
     // Kiem tra lai ngay truoc khi kick: neu vua san sang / vua mo doi ve thi bo qua (tranh race voi toggle-ready / changing-ticket).
     const readyMap = roomReadyStates.get(roomId);
     if(readyMap && readyMap.get(targetUserId)) return false;
-    const changingMap = roomChangingStates.get(roomId);
-    if(changingMap && changingMap.get(targetUserId)) return false;
+    if(_isActuallyChanging(roomId, targetUserId)) return false;
     const kickedName = target.username || 'Người chơi';
     await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', targetUserId);
     if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(targetUserId);
@@ -2639,19 +2653,44 @@ async function autoKickNotReadyPlayer(roomId, targetUserId){
 async function sweepAutoKickNotReady(){
   try{
     const now = Date.now();
-    for(const [roomId, sinceMap] of [...roomNotReadySince.entries()]){
-      if(!sinceMap || sinceMap.size === 0) continue;
-      const {data: room} = await supabase.from('rooms').select('id,status').eq('id', roomId).single();
-      if(!room || room.status !== 'waiting'){ roomNotReadySince.delete(roomId); continue; }
+    // QUET THEO DB, KHONG theo roomNotReadySince: nguoi vao phong truoc khi deploy / restart server,
+    // hoac vao lai bang register-socket ma khong qua join-room, se khong co moc dem trong RAM.
+    // Sweep tu gieo moc cho ho (dem 30s ke tu lan quet thay ho, KHONG kick ngay de tranh kick oan sau restart).
+    const {data: rooms} = await supabase.from('rooms').select('id,status,host_id').eq('status','waiting');
+    for(const room of (rooms || [])){
+      const roomId = room.id;
       const game = activeGames.get(roomId);
       if(game && game.isDrawing) continue;
-      for(const [userId, since] of [...sinceMap.entries()]){
+      const {data: players} = await supabase.from('room_players').select('user_id,username,is_bot').eq('room_id', roomId);
+      const hostId = room.host_id || roomHosts.get(roomId);
+      const readyMap = roomReadyStates.get(roomId);
+      for(const pl of (players || [])){
+        if(!pl || pl.is_bot) continue;
+        if(hostId && hostId === pl.user_id) continue; // host luon ready
+        if(readyMap && readyMap.get(pl.user_id)){ _clearNotReadySince(roomId, pl.user_id); continue; }
+        if(_isActuallyChanging(roomId, pl.user_id)) continue; // dang doi ve that -> tam dung, khong gieo moc
+        const sinceMap = roomNotReadySince.get(roomId);
+        const since = sinceMap ? sinceMap.get(pl.user_id) : null;
+        if(!since){
+          // Lan dau thay nguoi nay chua san sang -> gieo moc ngay bay gio, kick sau 30s neu van chua san sang.
+          _markNotReadySince(roomId, pl.user_id);
+          console.log(`[AUTO-KICK] ${roomId} - gieo moc cho ${pl.user_id} (${pl.username||''}) chua san sang, se kick sau 30s neu khong doi ve / khong san sang`);
+          continue;
+        }
         if(now - since < AUTO_KICK_NOT_READY_MS) continue;
-        // Neu dang doi ve thi tam dung (da xoa moc o _setChanging, nhung phong truong hop race).
-        const changingMap = roomChangingStates.get(roomId);
-        if(changingMap && changingMap.get(userId)){ _clearNotReadySince(roomId, userId); continue; }
-        const ok = await autoKickNotReadyPlayer(roomId, userId);
-        if(!ok) _clearNotReadySince(roomId, userId); // tranh quet lai mai neu khong kick duoc (vd da roi phong)
+        const ok = await autoKickNotReadyPlayer(roomId, pl.user_id);
+        // KHONG xoa moc khi kick that bai: de lan quet sau thu lai (vd room vua chuyen trang thai tam thoi).
+        // Chi xoa khi nguoi do da khong con trong DB — autoKick da xoa moc khi kick thanh cong.
+        if(!ok){
+          const {data: still} = await supabase.from('room_players').select('id').eq('room_id', roomId).eq('user_id', pl.user_id).maybeSingle();
+          if(!still) _clearNotReadySince(roomId, pl.user_id);
+        }
+      }
+      // Don moc cua nguoi da roi phong (khong con trong DB) de map khong phi to dan.
+      const sinceMap2 = roomNotReadySince.get(roomId);
+      if(sinceMap2){
+        const alive = new Set((players||[]).map(x=>x.user_id));
+        for(const uid of [...sinceMap2.keys()]) if(!alive.has(uid)) sinceMap2.delete(uid);
       }
     }
   }catch(e){ console.log('[AUTO-KICK-SWEEP] error', e.message); }

@@ -2318,7 +2318,7 @@ app.get('/api/rooms/:roomId', async (req,res)=>{
       requiresRealBalance: roomIsDemo === false,
       status: room.status,
       isPlaying,
-      audioMode: roomAudioModes.get(roomId) || room.audio_mode || 'MUSIC'
+      audioMode: roomAudioModes.get(roomId) || room.audio_mode || DEFAULT_AUDIO_MODE
     });
   }catch(e){
     res.status(500).json({error: e.message});
@@ -2355,7 +2355,12 @@ const activeGames = new Map();
 // game-finished-can-restart CHI duoc gui SAU khi banner tat, neu khong client auto-ready/auto-start
 // se ep vao van moi khi banner van dang hien, nut San sang / Cho san sang bi hien trong luc quay so.
 const WINNER_ANNOUNCE_MS = 10500;
-const roomAudioModes = new Map(); // audio mode sync
+const DEFAULT_AUDIO_MODE = 'VOICE'; // MAC DINH: Giong doc so. MUSIC = Giong hat (nhac Lo To). Deploy lai / phong moi deu ve VOICE tru khi host doi.
+const roomAudioModes = new Map(); // audio mode sync (RAM, mat khi restart — lua chon cua host duoc persist xuong DB o change-audio-mode)
+function _resolveAudioMode(roomId, room){
+  const m = roomAudioModes.get(roomId) || (room && room.audio_mode);
+  return (m === 'MUSIC' || m === 'VOICE') ? m : DEFAULT_AUDIO_MODE;
+}
 const roomReadyStates = new Map(); // roomId -> Map(userId -> isReady)
 // AUTO-KICK AFK (30s): chi kick khi waiting + chua san sang + KHONG dang doi ve.
 // roomChangingStates: roomId -> Map(userId -> true) — server la source of truth, khong chi broadcast.
@@ -3298,7 +3303,7 @@ socket.join(roomId);
           }
           
           if(game.drawn && game.drawn.length>0){
-            const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || "MUSIC";
+            const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
             socket.emit('reconnect-sync', {
               roomId,
               drawn: [...game.drawn],
@@ -3373,7 +3378,7 @@ socket.join(roomId);
     // Emit room-info with hostId and status
     const hostIdToSend = room.host_id || roomHosts.get(roomId) || null;
     io.to(roomId).emit('room-info', {...room, hostId: hostIdToSend, host_id: hostIdToSend, status: room.status || 'waiting', isPlaying: room.status==='playing'});
-    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || "MUSIC";
+    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || DEFAULT_AUDIO_MODE;
     io.to(roomId).emit('room-audio-mode', {roomId, mode: currentAudioMode});
     socket.emit('room-audio-mode', {roomId, mode: currentAudioMode});
     const joinedPlayer = players.find(p=>p.user_id===userId);
@@ -3654,7 +3659,7 @@ socket.join(roomId);
     io.to(roomId).emit('players-update', players);
     const {data: room} = await supabase.from('rooms').select('*').eq('id',roomId).single();
     io.to(roomId).emit('room-info', room);
-    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || "MUSIC";
+    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || DEFAULT_AUDIO_MODE;
     io.to(roomId).emit('room-audio-mode', {roomId, mode: currentAudioMode});
     socket.emit('room-audio-mode', {roomId, mode: currentAudioMode});
     const joinedPlayer = players.find(p=>p.user_id===userId);
@@ -3806,7 +3811,8 @@ socket.join(roomId);
         syncCheckInterval: null,
         isPausedForReconnect: false,
         waitingForReconnect: false,
-        audioSyncEnabled: true
+        audioSyncEnabled: true,
+        audioMode: _resolveAudioMode(roomId, roomData)
       };
       console.log(`[GAME START] ${roomId} - ${realPlayers.length} players, expectedAcks=${gameState.expectedAcks}, audioSyncEnabled=true`);
       activeGames.set(roomId, gameState);
@@ -3855,7 +3861,7 @@ socket.join(roomId);
 
         await supabase.from('rooms').update({current_numbers: game.drawn}).eq('id',roomId);
         // Gửi full drawn để frontend đồng bộ ngay, không chờ audio
-                const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || "MUSIC";
+                const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
         io.to(roomId).emit('number-drawn', {number:num, drawn: [...game.drawn], audioVariant, drawIndex: game.drawn.length-1, roomId, audioMode: currentRoomAudioMode});
 
         // ==== LOGIC WIN MỚI: SOLO HÒA NẾU CẢ NGƯỜI + BOT CÙNG WIN ====
@@ -4393,7 +4399,7 @@ socket.join(roomId);
         // FIX SMART TIMEOUT: Nhạc Lô Tô ~30s, Giọng đọc ~2.5s
         let waited = 0;
         const checkInterval = 300;
-        const audioModeForTimeout = game.audioMode || roomAudioModes.get(roomId) || "VOICE";
+        const audioModeForTimeout = game.audioMode || roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
         const isMusicMode = audioModeForTimeout === "MUSIC";
         const maxWaitTime = isMusicMode ? 45000 : 12000; // MUSIC: 45s, VOICE: 12s
         const expectedPlayers = ()=> {
@@ -4539,6 +4545,7 @@ socket.join(roomId);
   socket.on('change-audio-mode', ({roomId, mode, userId})=>{
     try{
       if(!roomId || !mode) return;
+      if(mode !== 'MUSIC' && mode !== 'VOICE') return; // chi nhan 2 mode hop le
       // Check host
       const hostId = roomHosts.get(roomId);
       // Try get from DB if not in cache
@@ -4551,6 +4558,9 @@ socket.join(roomId);
         }
         console.log(`[AUDIO MODE CHANGE] ${roomId} - Host ${userId} changed mode to ${mode}`);
         roomAudioModes.set(roomId, mode);
+        // Persist lua chon cua host xuong DB (neu bang rooms co cot audio_mode) de deploy lai khong mat.
+        // Neu cot chua co thi update loi -> catch bo qua, RAM van dung.
+        supabase.from('rooms').update({audio_mode: mode}).eq('id', roomId).then(()=>{}).catch(()=>{});
         const game = activeGames.get(roomId);
         if(game) game.audioMode = mode;
         io.to(roomId).emit('audio-mode-changed', {roomId, mode, userId});
@@ -4562,6 +4572,9 @@ socket.join(roomId);
         }
         console.log(`[AUDIO MODE CHANGE] ${roomId} - Player ${userId} changed mode to ${mode}`);
         roomAudioModes.set(roomId, mode);
+        // Persist lua chon cua host xuong DB (neu bang rooms co cot audio_mode) de deploy lai khong mat.
+        // Neu cot chua co thi update loi -> catch bo qua, RAM van dung.
+        supabase.from('rooms').update({audio_mode: mode}).eq('id', roomId).then(()=>{}).catch(()=>{});
         const game = activeGames.get(roomId);
         if(game) game.audioMode = mode;
         io.to(roomId).emit('audio-mode-changed', {roomId, mode, userId});
@@ -4571,7 +4584,7 @@ socket.join(roomId);
 
   socket.on('get-room-audio-mode', ({roomId})=>{
     try{
-      const mode = roomAudioModes.get(roomId) || "MUSIC";
+      const mode = roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
       socket.emit('room-audio-mode', {roomId, mode});
     }catch(e){}
   });

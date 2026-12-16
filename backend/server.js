@@ -2371,7 +2371,7 @@ const roomChangingStates = new Map();
 const roomChangingSince = new Map(); // roomId -> Map(userId -> timestamp) — de phat hien changing:true bi ket (client quen gui changing:false)
 const roomNotReadySince = new Map();
 const roomOfflineSince = new Map(); // roomId -> Map(userId -> timestamp) — moc lan dau thay OFFLINE + chua san sang (quet theo socket that trong phong, khong theo reconnectingPlayers vi cai do bi xoa khi giu ghe)
-const AUTO_KICK_NOT_READY_MS = 30 * 1000;
+const AUTO_KICK_NOT_READY_MS = 300 * 1000;
 function _getRoomMap(map, roomId){ if(!map.has(roomId)) map.set(roomId, new Map()); return map.get(roomId); }
 function _markNotReadySince(roomId, userId){ _getRoomMap(roomNotReadySince, roomId).set(userId, Date.now()); }
 function _clearNotReadySince(roomId, userId){ const m = roomNotReadySince.get(roomId); if(m) m.delete(userId); }

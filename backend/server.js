@@ -2322,7 +2322,7 @@ app.get('/api/rooms/:roomId', async (req,res)=>{
       isPlaying,
       reserveUserIds: getReserveUserIds(roomId),
       reserveCount: getReserveUserIds(roomId).length,
-      audioMode: roomAudioModes.get(roomId) || room.audio_mode || 'MUSIC'
+      audioMode: roomAudioModes.get(roomId) || room.audio_mode || DEFAULT_AUDIO_MODE
     });
   }catch(e){
     res.status(500).json({error: e.message});
@@ -2359,8 +2359,57 @@ const activeGames = new Map();
 // game-finished-can-restart CHI duoc gui SAU khi banner tat, neu khong client auto-ready/auto-start
 // se ep vao van moi khi banner van dang hien, nut San sang / Cho san sang bi hien trong luc quay so.
 const WINNER_ANNOUNCE_MS = 10500;
-const roomAudioModes = new Map(); // audio mode sync
+const DEFAULT_AUDIO_MODE = 'VOICE'; // MAC DINH: Giong doc so. MUSIC = Giong hat (nhac Lo To). Deploy lai / phong moi deu ve VOICE tru khi host doi.
+const roomAudioModes = new Map(); // audio mode sync (RAM, mat khi restart — lua chon cua host duoc persist xuong DB o change-audio-mode)
+function _resolveAudioMode(roomId, room){
+  const m = roomAudioModes.get(roomId) || (room && room.audio_mode);
+  return (m === 'MUSIC' || m === 'VOICE') ? m : DEFAULT_AUDIO_MODE;
+}
 const roomReadyStates = new Map(); // roomId -> Map(userId -> isReady)
+// AUTO-KICK AFK (30s): chi kick khi waiting + chua san sang + KHONG dang doi ve.
+// roomChangingStates: roomId -> Map(userId -> true) — server la source of truth, khong chi broadcast.
+// roomNotReadySince: roomId -> Map(userId -> timestamp ms) — moc bat dau tinh 30s chua san sang.
+// Khi dang doi ve: tam dung dem (xoa moc). Khi het doi ve ma van chua san sang: bat dau dem lai tu 0.
+// Khi san sang: xoa moc. Khi vao phong / doi ve xong ma van chua san sang: bat dau dem.
+const roomChangingStates = new Map();
+const roomChangingSince = new Map(); // roomId -> Map(userId -> timestamp) — de phat hien changing:true bi ket (client quen gui changing:false)
+const roomNotReadySince = new Map();
+const roomOfflineSince = new Map(); // roomId -> Map(userId -> timestamp) — moc lan dau thay OFFLINE + chua san sang (quet theo socket that trong phong, khong theo reconnectingPlayers vi cai do bi xoa khi giu ghe)
+const AUTO_KICK_NOT_READY_MS = 300 * 1000;
+function _getRoomMap(map, roomId){ if(!map.has(roomId)) map.set(roomId, new Map()); return map.get(roomId); }
+function _markNotReadySince(roomId, userId){ _getRoomMap(roomNotReadySince, roomId).set(userId, Date.now()); }
+function _clearNotReadySince(roomId, userId){ const m = roomNotReadySince.get(roomId); if(m) m.delete(userId); }
+function _clearOfflineSince(roomId, userId){ const m = roomOfflineSince.get(roomId); if(m) m.delete(userId); }
+// AUTO-KICK FIX: xoa toan bo moc dem cua phong. Goi khi van bat dau va khi van ket thuc,
+// de thoi gian chua san sang chi tinh tu sau van, khong tinh don tu truoc/trong van.
+function _resetAutoKickMarks(roomId){ roomNotReadySince.delete(roomId); roomOfflineSince.delete(roomId); }
+// Nguoi nay con socket song dang o trong phong khong (chong timer reconnect cu kick nguoi da online lai)
+function _isUserPresentInRoom(roomId, userId){
+  try{
+    const sids = connectedUserSockets.get(userId);
+    if(sids){ for(const sid of sids){ const skt = io.sockets.sockets.get(sid); if(skt && skt.connected && skt.rooms && skt.rooms.has(roomId)) return true; } }
+  }catch(e){}
+  return false;
+}
+function _setChanging(roomId, userId, changing){
+  const m = _getRoomMap(roomChangingStates, roomId);
+  if(changing){ m.set(userId, true); _getRoomMap(roomChangingSince, roomId).set(userId, Date.now()); _clearNotReadySince(roomId, userId); }
+  else { m.delete(userId); const cm = roomChangingSince.get(roomId); if(cm) cm.delete(userId); }
+}
+function _isActuallyChanging(roomId, userId){
+  const m = roomChangingStates.get(roomId);
+  if(!(m && m.get(userId))) return false;
+  // CHANGING KET: client mo man doi ve roi khong gui changing:false (tat modal / loi frontend)
+  // -> qua 120s thi coi nhu KHONG con doi ve nua, de sweep gieo moc + kick sau 30s tiep theo.
+  const sinceMap = roomChangingSince.get(roomId);
+  const since = sinceMap ? sinceMap.get(userId) : null;
+  if(since && Date.now() - since > 120 * 1000){
+    console.log(`[AUTO-KICK] ${roomId} - ${userId} changing:true ket >120s, coi nhu khong doi ve`);
+    _setChanging(roomId, userId, false);
+    return false;
+  }
+  return true;
+}
 const roomHosts = new Map(); // roomId -> hostId cache
 const connectedUserSockets = new Map(); // userId -> Set(socketId) for private chat
 const pendingFriendRequests = new Map(); // key: toUserId_fromUserId -> request data
@@ -2405,6 +2454,9 @@ function excludeReserveFromGamePlayers(roomId, players){
 // Van ket thuc: du bi -> nguoi choi thuong. Tra ve danh sach userId vua duoc thang.
 // Chi xoa trang thai du bi, KHONG tu ready - ho tu bam San sang nhu yeu cau.
 function promoteReservePlayers(roomId, reason, notify){
+  // AUTO-KICK FIX: van ket thuc (ke ca khong co du bi) -> xoa moc cu, dem lai tu dau sau van.
+  // waiting_leave khong phai ket thuc van nen khong reset, tranh gia han AFK cho nguoi con lai.
+  if(reason !== 'waiting_leave') _resetAutoKickMarks(roomId);
   const ids = getReserveUserIds(roomId);
   if(ids.length===0) return ids;
   roomReservePlayers.delete(roomId);
@@ -2639,6 +2691,122 @@ async function broadcastPlayersWithReady(roomId){
     io.to(roomId).emit('room-info', { ...room, hostId: room.host_id, host_id: room.host_id });
   }catch(e){ console.log('broadcastPlayersWithReady error', e.message); }
 }
+// ==== AUTO-KICK NGUOI CHOI KHONG SAN SANG QUA 30s ====
+// Dung chung 1 luong xoa nhu kick-player tay: xoa row room_players, xoa ready/changing,
+// emit player-kicked (reason:'auto_not_ready') TRUOC khi cat socket, broadcast players-update, chuyen host neu can.
+// KHONG tru tien / KHONG tinh la roi tu y / KHONG kich hoat last-man: phong dang waiting, chua quay, chua co pot.
+// Chi goi khi room.status==='waiting' va khong co game dang quay. Bot + host (luon ready) khong bao gio bi kick.
+async function autoKickNotReadyPlayer(roomId, targetUserId, opts = {}){
+  try{
+    const {data: room} = await supabase.from('rooms').select('*').eq('id', roomId).single();
+    // Giua 2 van DB de status='finished' (frontend chi emit room-status:waiting), van la luc cho san sang -> phai kick duoc.
+    if(!room || (room.status !== 'waiting' && room.status !== 'finished')) return false;
+    const game = activeGames.get(roomId);
+    if((game && game.isDrawing) || room.status === 'playing' || room.status === 'counting') return false;
+    const hostId = room.host_id || roomHosts.get(roomId);
+    if(hostId && hostId === targetUserId) return false; // host luon ready
+    if(isReservePlayer(roomId, targetUserId)) return false; // du bi dang cho van sau, khong auto-kick
+    const {data: target} = await supabase.from('room_players').select('*').eq('room_id', roomId).eq('user_id', targetUserId).maybeSingle();
+    if(!target || target.is_bot) return false;
+    // Kiem tra lai ngay truoc khi kick: neu vua san sang / vua mo doi ve thi bo qua (tranh race voi toggle-ready / changing-ticket).
+    const readyMap = roomReadyStates.get(roomId);
+    if(readyMap && readyMap.get(targetUserId)) return false;
+    if(_isActuallyChanging(roomId, targetUserId)) return false;
+    const kickedName = target.username || 'Người chơi';
+    await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', targetUserId);
+    if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(targetUserId);
+    _clearNotReadySince(roomId, targetUserId);
+    _clearOfflineSince(roomId, targetUserId);
+    if(roomChangingStates.has(roomId)) roomChangingStates.get(roomId).delete(targetUserId);
+    const _reason = opts.reason || 'auto_not_ready';
+    const _isOffline = !!opts.isOffline;
+    console.log(`[AUTO-KICK] ${roomId} - auto kick ${targetUserId} (${kickedName}) vi ${_isOffline ? 'offline + ' : ''}khong san sang qua 30s`);
+    io.to(roomId).emit('player-kicked', {roomId, userId: targetUserId, username: kickedName, kickedBy: 'system', reason: _reason, isOffline: _isOffline, message: _isOffline ? `${kickedName} đã bị mời ra khỏi phòng vì offline và không sẵn sàng quá ${Math.round(AUTO_KICK_NOT_READY_MS/1000)} giây` : `${kickedName} đã bị mời ra khỏi phòng vì không sẵn sàng quá ${Math.round(AUTO_KICK_NOT_READY_MS/1000)} giây`});
+    try{ onWinLimitPlayerLeft(roomId, targetUserId); }catch(e){}
+    try{
+      const sids = connectedUserSockets.get(targetUserId);
+      if(sids){ for(const sid of [...sids]){ const skt = io.sockets.sockets.get(sid); if(skt) skt.leave(roomId); } }
+    }catch(e){}
+    const {data: players} = await supabase.from('room_players').select('*').eq('room_id', roomId);
+    io.to(roomId).emit('players-update', attachReady(roomId, players, hostId));
+    await transferHostIfNeeded(roomId, targetUserId, 'host_auto_kicked');
+    return true;
+  }catch(e){ console.log('autoKickNotReadyPlayer error', e.message); return false; }
+}
+async function sweepAutoKickNotReady(){
+  try{
+    const now = Date.now();
+    // QUET waiting + finished: giua 2 van DB la 'finished', frontend chi emit room-status:waiting.
+    // QUET THEO DB + SOCKET THAT: nguoi vao phong truoc khi deploy / restart, hoac vao lai bang register-socket
+    // ma khong qua join-room, se khong co moc dem trong RAM -> sweep tu gieo moc (kick sau 30s, khong kick ngay).
+    const {data: rooms} = await supabase.from('rooms').select('id,status,host_id').in('status', ['waiting','finished']);
+    for(const room of (rooms || [])){
+      const roomId = room.id;
+      const game = activeGames.get(roomId);
+      if(game && game.isDrawing) continue;
+      // Socket that dang trong phong = nguon that cho online/offline. reconnectingPlayers KHONG dung duoc
+      // vi khi giu ghe (waiting/finished) no bi xoa ngay, lam nguoi offline trong giong nhu online.
+      let presentIds = new Set();
+      try{
+        const socks = await io.in(roomId).fetchSockets();
+        for(const s of socks){ if(s.data && s.data.userId) presentIds.add(s.data.userId); }
+      }catch(e){}
+      const {data: players} = await supabase.from('room_players').select('user_id,username,is_bot').eq('room_id', roomId);
+      const hostId = room.host_id || roomHosts.get(roomId);
+      const readyMap = roomReadyStates.get(roomId);
+      for(const pl of (players || [])){
+        if(!pl || pl.is_bot) continue;
+        if(hostId && hostId === pl.user_id) continue; // host luon ready
+        if(isReservePlayer(roomId, pl.user_id)){ _clearNotReadySince(roomId, pl.user_id); _clearOfflineSince(roomId, pl.user_id); continue; } // du bi cho van sau, khong auto-kick
+        if(readyMap && readyMap.get(pl.user_id)){ _clearNotReadySince(roomId, pl.user_id); _clearOfflineSince(roomId, pl.user_id); continue; }
+        if(_isActuallyChanging(roomId, pl.user_id)) continue; // dang doi ve that -> tam dung, khong gieo moc
+        const isOffline = !presentIds.has(pl.user_id);
+        if(isOffline){
+          // OFFLINE + CHUA SAN SANG: gieo moc offline rieng, du 30s offline thi kick.
+          // Nguoi vua rot mang cung duoc 30s de reconnect (dem tu lan quet dau tien thay offline).
+          // Offline nhung DA san sang thi GIU GHE (ho co the vao lai), chi kick khi kem chua san sang.
+          const offMap = roomOfflineSince.get(roomId);
+          const offSince = offMap ? offMap.get(pl.user_id) : null;
+          if(!offSince){
+            _getRoomMap(roomOfflineSince, roomId).set(pl.user_id, now);
+            console.log(`[AUTO-KICK] ${roomId} - gieo moc OFFLINE cho ${pl.user_id} (${pl.username||''}) chua san sang, se kick sau 30s offline neu khong vao lai`);
+            continue;
+          }
+          if(now - offSince < AUTO_KICK_NOT_READY_MS) continue;
+          const ok = await autoKickNotReadyPlayer(roomId, pl.user_id, {reason: 'auto_offline_not_ready', isOffline: true});
+          if(!ok){
+            const {data: still} = await supabase.from('room_players').select('id').eq('room_id', roomId).eq('user_id', pl.user_id).maybeSingle();
+            if(!still){ _clearOfflineSince(roomId, pl.user_id); _clearNotReadySince(roomId, pl.user_id); }
+          }
+          continue;
+        }
+        // ONLINE + CHUA SAN SANG: dung moc not-ready nhu cu.
+        _clearOfflineSince(roomId, pl.user_id);
+        const sinceMap = roomNotReadySince.get(roomId);
+        const since = sinceMap ? sinceMap.get(pl.user_id) : null;
+        if(!since){
+          _markNotReadySince(roomId, pl.user_id);
+          console.log(`[AUTO-KICK] ${roomId} - gieo moc cho ${pl.user_id} (${pl.username||''}) chua san sang, se kick sau 30s neu khong doi ve / khong san sang`);
+          continue;
+        }
+        if(now - since < AUTO_KICK_NOT_READY_MS) continue;
+        const ok = await autoKickNotReadyPlayer(roomId, pl.user_id);
+        if(!ok){
+          const {data: still} = await supabase.from('room_players').select('id').eq('room_id', roomId).eq('user_id', pl.user_id).maybeSingle();
+          if(!still) _clearNotReadySince(roomId, pl.user_id);
+        }
+      }
+      // Don moc cua nguoi da roi phong (khong con trong DB) de map khong phi to dan.
+      const alive = new Set((players||[]).map(x=>x.user_id));
+      for(const mp of [roomNotReadySince, roomOfflineSince]){
+        const m2 = mp.get(roomId);
+        if(m2){ for(const uid of [...m2.keys()]) if(!alive.has(uid)) m2.delete(uid); }
+      }
+    }
+  }catch(e){ console.log('[AUTO-KICK-SWEEP] error', e.message); }
+}
+// Quet moi 10s de kick dung hen ~30s (khong doi toi cleanup 60s). Khong dung setInterval rieng cho tung nguoi choi.
+setInterval(()=>{ sweepAutoKickNotReady().catch(e=>console.log('[AUTO-KICK-SWEEP] error', e.message)); }, 10 * 1000);
 // Chuyen host: chi goi khi host cu da roi that / bi kick / mat mang qua han.
 // Khong doi khi host chi tam roi (keepSeat) - truong hop do da return som truoc khi goi ham nay.
 async function transferHostIfNeeded(roomId, leavingUserId, reason){
@@ -2868,6 +3036,12 @@ function getReconnectKey(roomId, userId){ return `${roomId}:${userId}`; }
 
 async function finalizeForfeitAndKick(roomId, userId, username){
   try{
+    // Nguoi da online lai (con socket song trong phong) thi KHONG kick, du timer grace cu con sot.
+    if(_isUserPresentInRoom(roomId, userId)){
+      console.log(`[RECONNECT FINAL SKIP] ${roomId} - ${userId} dang online trong phong, khong kick`);
+      reconnectingPlayers.delete(getReconnectKey(roomId, userId));
+      return;
+    }
     const game = activeGames.get(roomId);
     const {data: roomNow} = await supabase.from('rooms').select('*').eq('id', roomId).single().catch(()=>({data:null}));
     const isSoloRoomFinal = roomId.startsWith('SOLO-');
@@ -3010,6 +3184,11 @@ function scheduleReconnectCheck(roomId, userId, username){
   entry.timer = setTimeout(async ()=>{
     const still = reconnectingPlayers.get(key);
     if(!still) return;
+    if(_isUserPresentInRoom(roomId, userId)){
+      console.log(`[RECONNECT] ${roomId} - ${userId} da online lai, dung dem grace`);
+      reconnectingPlayers.delete(key);
+      return;
+    }
     console.log(`[RECONNECT] ${roomId} - ${userId} attempt ${still.attempt}/${MAX_RECONNECT_ATTEMPTS} timed out`);
     still.attempt += 1;
     if(still.attempt > MAX_RECONNECT_ATTEMPTS){
@@ -3052,7 +3231,16 @@ io.on('connection', (socket)=>{
     }
   }catch(e){ console.log('recovered cleanup error', e.message); }
   // FIX 3: Heartbeat tu client (20s) - giu NAT / mobile radio alive, khong broadcast.
-  socket.on('heartbeat', (d)=>{ try{ if(d && d.userId) socket.data.userId = d.userId; if(d && d.roomId) socket.data.roomId = d.roomId; }catch(e){} });
+  socket.on('heartbeat', (d)=>{ try{
+    if(d && d.userId) socket.data.userId = d.userId;
+    if(d && d.roomId) socket.data.roomId = d.roomId;
+    // Con heartbeat = con online -> huy debounce disconnect dang cho (tranh danh dau mat ket noi oan)
+    if(socket.data.userId && socket.data.roomId){
+      const _rkHb = getReconnectKey(socket.data.roomId, socket.data.userId);
+      const _ptHb = pendingDisconnectTimers.get(_rkHb);
+      if(_ptHb){ clearTimeout(_ptHb); pendingDisconnectTimers.delete(_rkHb); }
+    }
+  }catch(e){} });
 
   socket.on('join-room', async ({roomId, userId, password, ticket, ticketColor, tickets, isDemo, isRejoin})=>{
     const {data: room} = await supabase.from('rooms').select('*').eq('id',roomId).single();
@@ -3135,6 +3323,16 @@ io.on('connection', (socket)=>{
 socket.join(roomId);
     socket.data.userId = userId;
     socket.data.roomId = roomId;
+    // AUTO-KICK: vao phong khi waiting + khong phai host + chua san sang -> bat dau dem 30s.
+    // Vao lai giua van dang quay (rejoin) thi khong dem, vi luc do khong can bam San sang.
+    try{
+      const _hostJoin = room.host_id || roomHosts.get(roomId);
+      const _isPlayingJoin = (room.status === 'playing' || room.status === 'counting');
+      if(!_isPlayingJoin && !isReserveJoin && _hostJoin !== userId){
+        const _rm = roomReadyStates.get(roomId);
+        if(!(_rm && _rm.get(userId))) _markNotReadySince(roomId, userId);
+      }
+    }catch(e){}
     // Track for private chat
     if(!connectedUserSockets.has(userId)){
       connectedUserSockets.set(userId, new Set());
@@ -3253,7 +3451,7 @@ socket.join(roomId);
           }
           
           if(game.drawn && game.drawn.length>0){
-            const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || "MUSIC";
+            const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
             socket.emit('reconnect-sync', {
               roomId,
               drawn: [...game.drawn],
@@ -3328,7 +3526,7 @@ socket.join(roomId);
     // Emit room-info with hostId and status
     const hostIdToSend = room.host_id || roomHosts.get(roomId) || null;
     io.to(roomId).emit('room-info', {...room, hostId: hostIdToSend, host_id: hostIdToSend, status: room.status || 'waiting', isPlaying: room.status==='playing', reserveUserIds: getReserveUserIds(roomId)});
-    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || "MUSIC";
+    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || DEFAULT_AUDIO_MODE;
     io.to(roomId).emit('room-audio-mode', {roomId, mode: currentAudioMode});
     socket.emit('room-audio-mode', {roomId, mode: currentAudioMode});
     const joinedPlayer = players.find(p=>p.user_id===userId);
@@ -3632,7 +3830,7 @@ socket.join(roomId);
     io.to(roomId).emit('players-update', players);
     const {data: room} = await supabase.from('rooms').select('*').eq('id',roomId).single();
     io.to(roomId).emit('room-info', room);
-    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || "MUSIC";
+    const currentAudioMode = roomAudioModes.get(roomId) || room.audio_mode || DEFAULT_AUDIO_MODE;
     io.to(roomId).emit('room-audio-mode', {roomId, mode: currentAudioMode});
     socket.emit('room-audio-mode', {roomId, mode: currentAudioMode});
     const joinedPlayer = players.find(p=>p.user_id===userId);
@@ -3795,10 +3993,14 @@ socket.join(roomId);
         syncCheckInterval: null,
         isPausedForReconnect: false,
         waitingForReconnect: false,
-        audioSyncEnabled: true
+        audioSyncEnabled: true,
+        audioMode: _resolveAudioMode(roomId, roomData)
       };
       console.log(`[GAME START] ${roomId} - ${realPlayers.length} players, expectedAcks=${gameState.expectedAcks}, audioSyncEnabled=true`);
       activeGames.set(roomId, gameState);
+      // AUTO-KICK FIX: van bat dau -> xoa moc not-ready/offline cu (gieo luc dem nguoc / truoc van),
+      // khong de moc cu het han ngay khi van vua xong roi kick oan.
+      _resetAutoKickMarks(roomId);
 
       const drawNextWithSync = async ()=>{
         const game = activeGames.get(roomId);
@@ -3849,7 +4051,7 @@ socket.join(roomId);
 
         await supabase.from('rooms').update({current_numbers: game.drawn}).eq('id',roomId);
         // Gửi full drawn để frontend đồng bộ ngay, không chờ audio
-                const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || "MUSIC";
+                const currentRoomAudioMode = game.audioMode || roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
         io.to(roomId).emit('number-drawn', {number:num, drawn: [...game.drawn], audioVariant, drawIndex: game.drawn.length-1, roomId, audioMode: currentRoomAudioMode});
 
         // ==== LOGIC WIN MỚI: SOLO HÒA NẾU CẢ NGƯỜI + BOT CÙNG WIN ====
@@ -4392,7 +4594,7 @@ socket.join(roomId);
         // FIX SMART TIMEOUT: Nhạc Lô Tô ~30s, Giọng đọc ~2.5s
         let waited = 0;
         const checkInterval = 300;
-        const audioModeForTimeout = game.audioMode || roomAudioModes.get(roomId) || "VOICE";
+        const audioModeForTimeout = game.audioMode || roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
         const isMusicMode = audioModeForTimeout === "MUSIC";
         const maxWaitTime = isMusicMode ? 45000 : 12000; // MUSIC: 45s, VOICE: 12s
         const expectedPlayers = ()=> {
@@ -4540,6 +4742,7 @@ socket.join(roomId);
   socket.on('change-audio-mode', ({roomId, mode, userId})=>{
     try{
       if(!roomId || !mode) return;
+      if(mode !== 'MUSIC' && mode !== 'VOICE') return; // chi nhan 2 mode hop le
       // Check host
       const hostId = roomHosts.get(roomId);
       // Try get from DB if not in cache
@@ -4552,6 +4755,9 @@ socket.join(roomId);
         }
         console.log(`[AUDIO MODE CHANGE] ${roomId} - Host ${userId} changed mode to ${mode}`);
         roomAudioModes.set(roomId, mode);
+        // Persist lua chon cua host xuong DB (neu bang rooms co cot audio_mode) de deploy lai khong mat.
+        // Neu cot chua co thi update loi -> catch bo qua, RAM van dung.
+        supabase.from('rooms').update({audio_mode: mode}).eq('id', roomId).then(()=>{}).catch(()=>{});
         const game = activeGames.get(roomId);
         if(game) game.audioMode = mode;
         io.to(roomId).emit('audio-mode-changed', {roomId, mode, userId});
@@ -4563,6 +4769,9 @@ socket.join(roomId);
         }
         console.log(`[AUDIO MODE CHANGE] ${roomId} - Player ${userId} changed mode to ${mode}`);
         roomAudioModes.set(roomId, mode);
+        // Persist lua chon cua host xuong DB (neu bang rooms co cot audio_mode) de deploy lai khong mat.
+        // Neu cot chua co thi update loi -> catch bo qua, RAM van dung.
+        supabase.from('rooms').update({audio_mode: mode}).eq('id', roomId).then(()=>{}).catch(()=>{});
         const game = activeGames.get(roomId);
         if(game) game.audioMode = mode;
         io.to(roomId).emit('audio-mode-changed', {roomId, mode, userId});
@@ -4572,7 +4781,7 @@ socket.join(roomId);
 
   socket.on('get-room-audio-mode', ({roomId})=>{
     try{
-      const mode = roomAudioModes.get(roomId) || "MUSIC";
+      const mode = roomAudioModes.get(roomId) || DEFAULT_AUDIO_MODE;
       socket.emit('room-audio-mode', {roomId, mode});
     }catch(e){}
   });
@@ -4598,6 +4807,9 @@ socket.join(roomId);
       }
       const readyMap = roomReadyStates.get(roomId);
       readyMap.set(userId, !!isReady);
+      // AUTO-KICK: san sang -> dung dem; bo san sang -> dem lai tu 0 (neu khong dang doi ve).
+      if(isReady) _clearNotReadySince(roomId, userId);
+      else { const cm = roomChangingStates.get(roomId); if(!(cm && cm.get(userId))) _markNotReadySince(roomId, userId); }
       console.log(`[READY] ${roomId} - ${userId} isReady=${isReady}`);
 
       // Lấy username
@@ -4708,6 +4920,10 @@ socket.join(roomId);
       io.to(roomId).emit('players-update', playersWithReady);
       io.to(roomId).emit('ready-update', {roomId, userId, username, isReady: false});
       io.to(roomId).emit('ticket-ready-update', { roomId, userId, username, isReady: false, isHost: false, showBadge: false, badgeText: '⏳ Chưa sẵn sàng' });
+      // AUTO-KICK: doi ve xong -> het doi ve, ve chua san sang -> bat dau dem tu luc nay.
+      // Du bi doi ve trong van / dang quay thi KHONG gieo moc (moc se het han oan khi van xong).
+      _setChanging(roomId, userId, false);
+      if(!isReservePlayer(roomId, userId) && !(game && game.isDrawing)) _markNotReadySince(roomId, userId);
 
     }catch(e){ console.log('change-ticket error', e.message); }
   });
@@ -4717,6 +4933,13 @@ socket.join(roomId);
   socket.on('changing-ticket', ({roomId, userId, changing})=>{
     try{
       if(!roomId || !userId) return;
+      _setChanging(roomId, userId, !!changing);
+      // Het doi ve ma van chua san sang -> dem lai tu 0. Dang doi ve -> tam dung dem.
+      if(!changing){
+        const readyMap = roomReadyStates.get(roomId);
+        const _gChanging = activeGames.get(roomId);
+        if(!(readyMap && readyMap.get(userId)) && !isReservePlayer(roomId, userId) && !(_gChanging && _gChanging.isDrawing)) _markNotReadySince(roomId, userId);
+      }
       io.to(roomId).emit('player-changing-ticket', {roomId, userId, changing: !!changing});
     }catch(e){ console.log('changing-ticket error', e.message); }
   });
@@ -4748,6 +4971,9 @@ socket.join(roomId);
       await supabase.from('room_players').delete().eq('room_id', roomId).eq('user_id', targetUserId);
       removeReservePlayer(roomId, targetUserId);
       if(roomReadyStates.has(roomId)) roomReadyStates.get(roomId).delete(targetUserId);
+      _clearNotReadySince(roomId, targetUserId);
+      _clearOfflineSince(roomId, targetUserId);
+      if(roomChangingStates.has(roomId)) roomChangingStates.get(roomId).delete(targetUserId);
       console.log(`[KICK] ${roomId} - host ${userId} kicked ${targetUserId} (${kickedName})`);
       // Bao cho ca phong TRUOC khi cat socket cua nguoi bi kick khoi room
       io.to(roomId).emit('player-kicked', {roomId, userId: targetUserId, username: kickedName, kickedBy: userId});
@@ -5201,6 +5427,15 @@ socket.on('false-win-detected', ({roomId, winner, reason, drawnCount})=>{
       connectedUserSockets.get(userId).add(socket.id);
       socket.data.userId = userId;
       if(roomId){ socket.join(roomId); socket.data.roomId = roomId; }
+      // Da online lai qua register-socket -> huy timer reconnect/debounce cu,
+      // neu khong timer cu van chay va kick nguoi dang online sau khi het grace.
+      try{
+        const _rkReg = getReconnectKey(roomId || socket.data.roomId, userId);
+        const _recReg = reconnectingPlayers.get(_rkReg);
+        if(_recReg){ if(_recReg.timer) clearTimeout(_recReg.timer); reconnectingPlayers.delete(_rkReg); }
+        const _ptReg = pendingDisconnectTimers.get(_rkReg);
+        if(_ptReg){ clearTimeout(_ptReg); pendingDisconnectTimers.delete(_rkReg); }
+      }catch(e){}
       socket.emit('register-socket-ok', {userId, roomId: roomId || socket.data.roomId});
     }catch(e){ console.log('register-socket error', e.message); }
   });

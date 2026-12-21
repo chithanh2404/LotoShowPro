@@ -4238,8 +4238,11 @@ socket.join(roomId);
               // MULTI-VE: pot tinh theo TONG SO VE, khong phai so nguoi. VD: phong 5000, A 2 ve + B 1 ve = 3 ve = 15000 pot.
               // Ve nao win tinh win, ve nao thua tinh thua - ke ca 1 nguoi co ca ve win lan ve thua.
               const _forfeitedTickets = (game.forfeitedPlayers||[]).reduce((s,fp)=> s + (fp.ticketCount||1), 0);
-              const _activeTickets = getTotalTicketsForPlayers(game.players.filter(pl=>!pl.is_bot));
-              const _origTickets = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers.filter(pl=>!pl.is_bot)) : _activeTickets;
+              // SOLO FIX: pot phai tinh ca ve BOT thua. Truoc day filter !is_bot nen solo 1 nguoi thang:
+              // totalTickets=1, losers=0, share=0 -> thang khong cong tien, trong khi bot thang van tru du.
+              // Phong thuong khong co bot nen khong anh huong. Bot khong co balance, chi gop vao pot ao.
+              const _activeTickets = getTotalTicketsForPlayers(game.players);
+              const _origTickets = game.originalPlayers ? getTotalTicketsForPlayers(game.originalPlayers) : _activeTickets;
               const totalTicketsForPot = Math.max(_activeTickets + _forfeitedTickets, _origTickets);
               const totalPlayersForPot = totalTicketsForPot; // giu ten cu cho log / emit, nhung gia tri la so VE
               const totalPot = totalTicketsForPot * bet;
